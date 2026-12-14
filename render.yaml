@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: the-dark-maze-knu
+    runtime: python
+    plan: free
+    region: singapore
+    buildCommand: pip install -r requirements.txt
+    startCommand: python server.py
+    envVars:
+      - key: MAZE_PIN
+        sync: false
