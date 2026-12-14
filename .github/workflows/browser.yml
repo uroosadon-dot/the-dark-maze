@@ -56,9 +56,8 @@ jobs:
               admin.get_by_role('button',name='UNLOCK').click()
               admin.locator('#operator').wait_for()
               red=admin.locator('#operator .team').first
-              for n in range(1,7):
-                  red.get_by_text('RED · '+str(n)+'/7',exact=False).wait_for()
-                  red.get_by_role('button',name='CPU +').click()
+              red.get_by_text('RED · 1/7',exact=False).wait_for()
+              red.get_by_role('button',name='FILL 7').click()
               red.get_by_text('RED · 7/7',exact=False).wait_for()
               screen=page('screen')
               screen.locator('#qr').wait_for()
@@ -75,7 +74,13 @@ jobs:
               player.get_by_text('ROUND COMPLETE').wait_for()
               screen.get_by_text('RED · DNF',exact=False).wait_for()
               admin.get_by_role('button',name='LOBBY',exact=True).click()
-              player.get_by_text('STANDBY / 대기 중').wait_for()
+              player.get_by_text('ROUND COMPLETE').wait_for()
+              with admin.expect_download() as download:
+                  admin.get_by_role('button',name='CSV ↓').click()
+              assert download.value.suggested_filename.endswith('.csv')
+              admin.on('dialog',lambda d:d.accept())
+              admin.get_by_role('button',name='RESET',exact=True).click()
+              player.locator('#join').wait_for()
               assert not errors,errors
               browser.close()
           print('PASS: Chromium mobile join, training, operator login, CPU fill, projector QR, round start and DNF, lobby return; no JavaScript exceptions')
