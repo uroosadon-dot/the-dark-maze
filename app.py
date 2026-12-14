@@ -1,0 +1,303 @@
+import asyncio, os, time, random, math, secrets, json, io, sys
+from collections import deque
+from aiohttp import web
+import qrcode
+
+TEAMS=['RED','BLUE','GREEN','YELLOW','PURPLE','ORANGE','PINK','CYAN','WHITE','BLACK']
+COLORS=['#e85b59','#629cfc','#60c895','#edc15d','#b58af5','#f18d4e','#e68cb1','#66d9de','#dddfe7','#8d96a8']
+THEMES=['WARD 09','SUBLEVEL 4','ASHEN HOTEL','THE MORGUE','BLACKSITE']
+N=31
+DIR=[(1,0),(-1,0),(0,1),(0,-1)]
+def maze(seed):
+    r=random.Random(seed); g=[[1]*N for _ in range(N)]; g[1][1]=0; stack=[(1,1)]
+    while stack:
+        x,y=stack[-1]; ns=[(x+2*a,y+2*b,a,b) for a,b in DIR if 0<x+2*a<N-1 and 0<y+2*b<N-1 and g[y+2*b][x+2*a]]
+        if not ns: stack.pop(); continue
+        xx,yy,a,b=r.choice(ns); g[y+b][x+a]=g[yy][xx]=0; stack.append((xx,yy))
+    for _ in range(28):
+        x,y=r.randrange(2,N-2),r.randrange(2,N-2)
+        if (g[y][x-1]==0 and g[y][x+1]==0) or (g[y-1][x]==0 and g[y+1][x]==0): g[y][x]=0
+    return g
+def distances(g,src):
+    d={src:0}; q=deque([src])
+    while q:
+        x,y=q.popleft()
+        for a,b in DIR:
+            p=x+a,y+b
+            if 0<=p[0]<N and 0<=p[1]<N and not g[p[1]][p[0]] and p not in d:
+                d[p]=d[x,y]+1;q.append(p)
+    return d
+def make_map(i):
+    g=maze(20261214+i*879); cells=[(x,y) for y in range(N) for x in range(N) if not g[y][x]]
+    e=max(distances(g,(1,1)),key=distances(g,(1,1)).get) if False else max(cells,key=lambda p:abs(p[0]-15)+abs(p[1]-15))
+    d=distances(g,e); r=random.Random(974+i); pool=[p for p in cells if d[p]>=24]; r.shuffle(pool)
+    starts=[]
+    for p in pool:
+        if all(abs(p[0]-q[0])+abs(p[1]-q[1])>=7 for q in starts): starts.append(p)
+        if len(starts)==7:break
+    assert len(starts)==7
+    items=[p for p in cells if p not in starts and p!=e]; r.shuffle(items)
+    return {'grid':g,'exit':[e[0]+.5,e[1]+.5],'starts':[[x+.5,y+.5] for x,y in starts],'items':[{'x':x+.5,'y':y+.5,'kind':k%5} for k,(x,y) in enumerate(items[:45])],'theme':THEMES[i]}
+MAPS=[make_map(i) for i in range(5)]
+def clone(v):return json.loads(json.dumps(v))
+def assign():
+    a=list(range(5))*2;random.shuffle(a);return a
+class Arena:
+    def __init__(self):
+        self.players={};self.sockets={};self.assignment=assign();self.records={};self.active=None;self.phase='lobby';self.start=0;self.world=None;self.mobs=[];self.tick=0;self.winner=None;self.next_mob=0
+    def counts(self,t):return sum(p['team']==t for p in self.players.values())
+    def new(self,name,t,cpu=False):
+        if self.counts(t)>=7 or self.phase=='running' and t==self.active:raise ValueError('Team unavailable / 팀 정원 초과 또는 경기 중')
+        pid=secrets.token_urlsafe(16)
+        used={p['slot'] for p in self.players.values() if p['team']==t}
+        slot=next(i for i in range(7) if i not in used)
+        self.players[pid]={'name':name[:24],'team':t,'slot':slot,'cpu':cpu,'online':cpu,'x':0,'y':0,'dx':0,'dy':0,'angle':0,'boost':0,'light':0,'shield':0,'immune':0,'event':None,'last':0,'deaths':0}
+        return pid
+    def begin(self,t):
+        if self.phase=='running' or t in self.records or self.counts(t)!=7:raise ValueError('Exactly 7 members required; recorded teams cannot replay.')
+        self.active=t;self.phase='running';self.start=time.monotonic();self.world=clone(MAPS[self.assignment[t]]);self.mobs=[];self.winner=None;self.next_mob=self.start+5
+        for p in self.players.values():
+            if p['team']==t:
+                p.update(x=self.world['starts'][p['slot']][0],y=self.world['starts'][p['slot']][1],dx=0,dy=0,boost=0,light=0,shield=0,immune=self.start+3,event=None,last=0,deaths=0)
+    def finish(self,p=None):
+        if self.phase!='running':return
+        elapsed=round(time.monotonic()-self.start,3)
+        self.records[self.active]={'seconds':elapsed if p else None,'winner':p['name'] if p else 'DNF'}
+        self.winner=p['name'] if p else 'DNF';self.phase='finished'
+    def lobby(self):
+        if self.phase=='running':self.finish()
+        self.phase='lobby';self.active=None;self.world=None;self.mobs=[]
+    def reset(self):
+        self.lobby();self.players.clear();self.records.clear();self.assignment=assign();self.winner=None
+    def valid(self,x,y,r=.19):
+        g=self.world['grid']
+        return all(0<=int(xx)<N and 0<=int(yy)<N and not g[int(yy)][int(xx)] for xx in (x-r,x+r) for yy in (y-r,y+r))
+    def move(self,p,dx,dy,speed,dt):
+        norm=max(1,math.hypot(dx,dy));dx/=norm;dy/=norm
+        x=p['x']+dx*speed*dt;y=p['y']+dy*speed*dt
+        if self.valid(x,p['y']):p['x']=x
+        if self.valid(p['x'],y):p['y']=y
+        if abs(dx)+abs(dy)>.05:p['angle']=math.atan2(dy,dx)
+    def next_step(self,p,target):
+        s=(int(p['x']),int(p['y']));g=self.world['grid'];d=distances(g,target)
+        # Center in a cell before turning at a corner.
+        cx,cy=s[0]+.5,s[1]+.5
+        if abs(cx-p['x'])>.10 or abs(cy-p['y'])>.10:
+            if p.get('way')!=s:return cx-p['x'],cy-p['y']
+        ns=[(s[0]+a,s[1]+b) for a,b in DIR if (s[0]+a,s[1]+b) in d]
+        if not ns or s==target:return cx-p['x'],cy-p['y']
+        n=min(ns,key=d.get);p['way']=s
+        return n[0]+.5-p['x'],n[1]+.5-p['y']
+    def event(self,p,kind):
+        p['event']={'id':secrets.token_hex(6),'kind':kind}
+    def step(self,dt):
+        if self.phase!='running':return
+        now=time.monotonic();ps=[p for p in self.players.values() if p['team']==self.active]
+        ex=self.world['exit']
+        for p in ps:
+            dx,dy=p['dx'],p['dy']
+            if p['cpu']:
+                dx,dy=self.next_step(p,(int(ex[0]),int(ex[1])));mag=math.hypot(dx,dy);dx,dy=(dx/mag,dy/mag) if mag>.04 else (0,0)
+            elif now-p['last']>.35:dx=dy=0
+            self.move(p,dx,dy,(1.8 if p['cpu'] else 3.0)*(1.45 if p['boost']>now else 1),dt)
+            for it in self.world['items'][:]:
+                if math.hypot(p['x']-it['x'],p['y']-it['y'])<.42:
+                    self.world['items'].remove(it);k=it['kind']
+                    if k==0:p['light']=now+9
+                    elif k==1:p['boost']=now+7
+                    elif k==2:p['shield']=now+12
+                    elif k==3:
+                        others=[v for v in ps if v is not p and not v['cpu']]
+                        target=random.choice(others) if others and random.random()>.25 else p;self.event(target,'prank')
+                    else:self.event(p,'hand')
+            if math.hypot(p['x']-ex[0],p['y']-ex[1])<.43:self.finish(p);return
+        if now>=self.next_mob and len(self.mobs)<3:
+            cells=[(x+.5,y+.5) for y,row in enumerate(self.world['grid']) for x,v in enumerate(row) if not v and all(math.hypot(x+.5-p['x'],y+.5-p['y'])>5 for p in ps)]
+            if cells:
+                x,y=random.choice(cells);self.mobs.append({'x':x,'y':y,'angle':0})
+            self.next_mob=now+18
+        for m in self.mobs:
+            p=min(ps,key=lambda p:math.hypot(p['x']-m['x'],p['y']-m['y']))
+            dx,dy=self.next_step(m,(int(p['x']),int(p['y'])));mag=math.hypot(dx,dy)
+            if mag>.05:self.move(m,dx/mag,dy/mag,2.15,dt)
+            for p in ps:
+                if math.hypot(p['x']-m['x'],p['y']-m['y'])<.52 and now>p['immune']:
+                    if p['shield']>now:p['shield']=0;p['immune']=now+3;self.event(p,'shield')
+                    else:
+                        p['x'],p['y']=self.world['starts'][p['slot']];p['immune']=now+3;p['deaths']+=1;p.pop('way',None);self.event(p,'caught')
+    def snapshot(self,role,pid=None):
+        now=time.monotonic();p=self.players.get(pid);spectator=role in ('admin','screen')
+        out={'phase':self.phase,'active':self.active,'records':self.records,'winner':self.winner,'elapsed':round(now-self.start,2) if self.phase=='running' else (self.records.get(self.active,{}).get('seconds') or 0),'teams':[{'name':t,'color':COLORS[i],'count':self.counts(i),'map':self.assignment[i] if spectator else None,'members':[{'name':q['name'],'cpu':q['cpu'],'online':q['online']} for q in self.players.values() if q['team']==i] if role=='admin' else []} for i,t in enumerate(TEAMS)]}
+        if spectator and self.world:
+            out.update(world=self.world,mobs=self.mobs,players=[{k:q[k] for k in ('name','x','y','angle','cpu','deaths')} for q in self.players.values() if q['team']==self.active])
+        if p:
+            out['me']={'name':p['name'],'team':p['team'],'x':p['x'],'y':p['y'],'angle':p['angle'],'boost':max(0,p['boost']-now),'light':max(0,p['light']-now),'shield':max(0,p['shield']-now),'deaths':p['deaths'],'event':p['event']}
+            if self.world and p['team']==self.active:
+                # Do not transmit teammates' coordinates. Map is needed for client-side occlusion.
+                out.update(world={'grid':self.world['grid'],'exit':self.world['exit'],'theme':self.world['theme'],'items':[v for v in self.world['items'] if math.hypot(v['x']-p['x'],v['y']-p['y'])<8]},mobs=[m for m in self.mobs if math.hypot(m['x']-p['x'],m['y']-p['y'])<8])
+        return out
+
+HTML=r"""<!doctype html><html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no"><title>THE DARK MAZE</title><style>
+*{box-sizing:border-box}html,body{margin:0;width:100%;height:100%;background:#080a0b;color:#ddd;font:14px system-ui,sans-serif;overflow:hidden}button,input,select{font:inherit;color:inherit;border:1px solid #3d4948;background:#111818;padding:12px;border-radius:4px}button{cursor:pointer;letter-spacing:.06em}button:hover{border-color:#df7761;color:#fff}button.primary{background:#81352e;border-color:#bd5c4b}button:disabled{opacity:.35;cursor:default}h1,h2,p{margin:0}h1{font:900 clamp(42px,9vw,122px)/.88 Georgia,serif;letter-spacing:.035em;color:#d1d1c4;text-shadow:0 4px 0 #272e2c,0 0 35px #8b332c;text-align:center}small,.muted{color:#82918e;letter-spacing:.1em}.eyebrow{color:#b86d5d;letter-spacing:.45em;font-size:11px}.top{position:absolute;left:0;right:0;top:0;display:flex;align-items:center;justify-content:space-between;padding:12px 18px;background:linear-gradient(#060809ee,transparent);z-index:5;pointer-events:none}.top>*{pointer-events:auto}.top strong{letter-spacing:.15em;font-family:Georgia}.clock{font:700 26px ui-monospace,monospace;color:#eadbc0}#view{position:absolute;width:100%;height:100%;inset:0}#menu{position:absolute;inset:0;overflow:auto;display:flex;align-items:center;justify-content:center;flex-direction:column;padding:48px 18px 22px;gap:20px;background:radial-gradient(ellipse at 50% 40%,#11191422,#030506b5 75%)}.panel{width:min(450px,94vw);background:#080c0de8;border:1px solid #38413c;padding:22px;display:grid;gap:12px;box-shadow:0 16px 50px #000b}.panel h2{font:24px Georgia}.line{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.line>*{flex:1}.teams{display:grid;grid-template-columns:repeat(2,1fr);gap:6px}.team{border-left:3px solid var(--c);text-align:left;padding:10px;display:flex;justify-content:space-between;gap:8px}.selected{outline:1px solid #fff;background:#29312f}.full{width:100%}.hidden{display:none!important}#operator{position:absolute;inset:60px 0 0 auto;width:min(350px,95vw);overflow:auto;padding:12px;background:#080c0de8;border-left:1px solid #35433e;z-index:6}#operator .team{display:block;margin-bottom:6px}#operator .team small{display:block;letter-spacing:0;margin-top:5px}#rank{width:min(360px,90vw);background:#080c0ddd;border:1px solid #35413e;padding:12px;display:grid;gap:6px}#rank div{display:flex;justify-content:space-between;border-bottom:1px solid #26302d;padding:6px}#qr{width:145px;height:145px;background:#fff;padding:5px}#status{color:#de8d75;min-height:18px}#hud{position:absolute;left:16px;top:68px;display:grid;gap:8px;z-index:4;pointer-events:none}#hud span{background:#090d0cbd;border-left:2px solid #918a69;padding:6px 10px}#stick{position:absolute;bottom:max(28px,env(safe-area-inset-bottom));left:24px;width:132px;height:132px;border:1px solid #c6d7ca66;border-radius:50%;background:radial-gradient(#dbe4d318,#10141277);touch-action:none;z-index:6;display:grid;place-items:center}#stick:after{content:'';position:absolute;inset:14px;border:1px dashed #bbc5bb3b;border-radius:50%;pointer-events:none}#knob{width:53px;height:53px;border:1px solid #b7c0a7;background:#6d776c77;border-radius:50%;pointer-events:none}#scare{position:absolute;inset:0;z-index:8;pointer-events:none;display:grid;place-items:center;background:#160908c9}#scare svg{width:min(85vw,650px);height:85vh;filter:drop-shadow(0 0 35px #a02c20);animation:lunge .65s ease-out both}@keyframes lunge{0%{transform:scale(.35);opacity:.2}28%{transform:scale(1.15);opacity:1}100%{transform:scale(1);opacity:0}}#notice{position:absolute;bottom:22px;right:18px;color:#b8b3a1;z-index:5;max-width:45%;text-align:right}.screenRank{position:absolute;right:15px;top:80px;z-index:4}.screenTitle{display:flex;gap:20px;align-items:center;flex-wrap:wrap;justify-content:center}.screenTitle #rank{width:320px}@media(max-height:700px){#menu{justify-content:flex-start;gap:12px}h1{font-size:clamp(35px,8vh,80px)}.panel{padding:14px;gap:8px}}@media(pointer:fine){#stick{opacity:.5}}
+</style></head><body><canvas id="view"></canvas><header class="top"><strong>THE DARK MAZE <small id="mode"></small></strong><span class="clock" id="clock">00:00.00</span><div class="line"><button id="audio">SOUND ON</button><button id="fs">⛶</button><button id="back" class="hidden">LOBBY</button></div></header><div id="menu"></div><aside id="operator" class="hidden"></aside><div id="hud" class="hidden"></div><div id="stick" class="hidden"><div id="knob"></div></div><div id="scare" class="hidden"></div><div id="notice"></div><script>
+'use strict';
+const $=s=>document.querySelector(s), C=$('#view'),ctx=C.getContext('2d'),menu=$('#menu'),op=$('#operator'),hud=$('#hud'),stick=$('#stick'),knob=$('#knob'),notice=$('#notice'), role=new URLSearchParams(location.search).get('role')||'player', names=['RED','BLUE','GREEN','YELLOW','PURPLE','ORANGE','PINK','CYAN','WHITE','BLACK'],colors=['#e85b59','#629cfc','#60c895','#edc15d','#b58af5','#f18d4e','#e68cb1','#66d9de','#dddfe7','#8d96a8'];
+let S={phase:'lobby',teams:names.map((name,i)=>({name,color:colors[i],count:0,members:[]})),records:{}},socket,token=localStorage.getItem('darkMazeToken')||'',pin=sessionStorage.getItem('mazePin')||'',authed=false,selected=0,practice=null,uiKey='',lastEvent='',audioCtx=null,muted=false,dx=0,dy=0,keys={},lastFoot=0,W=1,H=1, last=performance.now(), cam=null, lastWorld=null, ambient=null;
+$('#mode').textContent=role==='admin'?' / CONTROL':role==='screen'?' / BROADCAST':' / SURVIVAL';
+const esc=s=>String(s??'').replace(/[&<>"']/g,x=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[x]));
+const fmt=t=>t==null?'DNF':String(Math.floor(t/60)).padStart(2,'0')+':'+String(Math.floor(t%60)).padStart(2,'0')+'.'+String(Math.floor(t*100%100)).padStart(2,'0');
+function send(o){if(socket?.readyState===1)socket.send(JSON.stringify(o))}
+function connect(){socket=new WebSocket((location.protocol==='https:'?'wss://':'ws://')+location.host+'/ws');socket.onopen=()=>{send({type:'hello',role,token,pin});notice.textContent='CONNECTED'};socket.onmessage=e=>{let m=JSON.parse(e.data);if(m.type==='state'){S=m.data;authed=true;if(S.me?.event&&S.me.event.id!==lastEvent){lastEvent=S.me.event.id;scare(S.me.event.kind)}updateUI()}else if(m.type==='joined'){token=m.token;localStorage.setItem('darkMazeToken',token)}else if(m.type==='error'){notice.textContent=m.message;if(m.auth){authed=false;pin='';sessionStorage.removeItem('mazePin');uiKey='';updateUI()}}};socket.onclose=()=>{notice.textContent='RECONNECTING…';setTimeout(connect,1500)}}
+function ranks(){let records=Object.entries(S.records||{}).sort((a,b)=>(a[1].seconds??Infinity)-(b[1].seconds??Infinity));return '<div id="rank"><small>LEADERBOARD / 기록</small>'+ (records.length?records.map(([i,r],n)=>'<div><b style="color:'+colors[i]+'">'+(r.seconds==null?'—':n+1)+'. '+names[i]+'</b><span>'+fmt(r.seconds)+'</span></div>').join(''):'<div>NO RECORDS YET</div>')+'</div>'}
+function teamButtons(){return '<div class="teams">'+S.teams.map((t,i)=>'<button class="team '+(selected===i?'selected':'')+'" style="--c:'+colors[i]+'" data-team="'+i+'"><b>'+t.name+'</b><span>'+t.count+'/7</span></button>').join('')+'</div>'}
+function title(){return '<div class="eyebrow">KNU · AFTER DARK · SEASON 01</div><h1>THE DARK<br>MAZE</h1><small>SEVEN ENTER. ONE MUST ESCAPE.</small>'}
+function updateUI(){
+ let playing=role==='player'&&(practice||S.phase==='running'&&S.me?.team===S.active&&S.world);
+ stick.classList.toggle('hidden',!playing);hud.classList.toggle('hidden',!playing);$('#back').classList.toggle('hidden',!practice);menu.classList.toggle('hidden',!!playing||((role==='screen'||role==='admin'&&authed)&&S.phase==='running'));
+ if(playing){let p=practice?.me||S.me;hud.innerHTML='<span>'+esc((practice?.world||S.world).theme)+'</span><span>RESPAWNS '+(p.deaths||0)+'</span>'+[['light','LIGHT'],['boost','SPEED'],['shield','SHIELD']].filter(([k])=>p[k]>0).map(([k,n])=>'<span>'+n+' '+Math.ceil(p[k])+'s</span>').join('');return}
+ let key=JSON.stringify([role,authed,S.phase,S.active,S.me?.name,S.me?.team,S.teams,S.records,selected,S.winner]);
+ if(key!==uiKey){uiKey=key;
+ if(role==='admin'&&!authed){menu.innerHTML=title()+'<form id="login" class="panel"><h2>CONTROL ROOM</h2><input id="pin" type="password" placeholder="Operator PIN" required><button class="primary">UNLOCK</button></form>';$('#login').onsubmit=e=>{e.preventDefault();pin=$('#pin').value;sessionStorage.setItem('mazePin',pin);send({type:'hello',role,pin})}}
+ else if(role==='admin'){menu.innerHTML=title()+ranks()+'<small>SELECT A TEAM IN CONTROL PANEL</small>'}
+ else if(role==='screen'){menu.innerHTML=title()+'<div class="screenTitle"><div class="panel" style="width:auto;align-items:center;text-align:center"><img id="qr" src="/qr"><b>SCAN TO ENTER / 참가 QR</b><small>'+esc(location.host)+'</small></div>'+ranks()+'</div>'+(S.phase==='finished'?'<h2 style="color:'+colors[S.active]+'">'+names[S.active]+' · '+fmt(S.records[S.active]?.seconds)+'</h2>':'')}
+ else if(!S.me){let old=$('#name')?.value||'';menu.innerHTML=title()+'<form id="join" class="panel"><h2>ENTER THE FACILITY</h2><input id="name" maxlength="24" placeholder="이름 / Your name" required>'+teamButtons()+'<button class="primary">JOIN TEAM / 참가</button><button type="button" id="practice">TRAINING / 연습</button></form>';$('#name').value=old;menu.querySelectorAll('[data-team]').forEach(b=>{b.type='button';b.onclick=()=>{selected=+b.dataset.team;updateUI()}});$('#join').onsubmit=e=>{e.preventDefault();send({type:'join',name:$('#name').value,team:selected})};$('#practice').onclick=startPractice}
+ else{menu.innerHTML=title()+'<div class="panel"><small style="color:'+colors[S.me.team]+'">'+names[S.me.team]+' TEAM · '+esc(S.me.name)+'</small><h2>'+(S.phase==='finished'&&S.active===S.me.team?'ROUND COMPLETE':'STANDBY / 대기 중')+'</h2><p>'+(S.phase==='finished'&&S.active===S.me.team?fmt(S.records[S.me.team]?.seconds):'운영자가 팀을 시작할 때까지 기다려 주세요.')+'</p><button id="practice" class="primary">TRAINING / 연습</button></div>'+ranks();$('#practice').onclick=startPractice}
+ }
+ op.classList.toggle('hidden',!(role==='admin'&&authed));
+ if(role==='admin'&&authed){let k=JSON.stringify([S.phase,S.active,S.teams,S.records]);if(op.dataset.key!==k){op.dataset.key=k;op.innerHTML='<small>OPERATOR / 팀 관리</small><div class="line" style="margin:10px 0"><button data-cmd="stop">END / DNF</button><button data-cmd="lobby">LOBBY</button><button data-cmd="reset">RESET</button></div>'+S.teams.map((t,i)=>'<div class="team" style="--c:'+colors[i]+'"><b>'+t.name+' · '+t.count+'/7 · '+(t.map==null?'':('MAP '+(t.map+1)))+'</b><small>'+t.members.map(p=>esc(p.name)+(p.cpu?' [CPU]':p.online?'':' [OFF]')).join(' · ')+'</small><div class="line"><button data-cmd="cpu" data-i="'+i+'" '+(t.count>=7||S.phase==='running'?'disabled':'')+'>CPU +</button><button data-cmd="start" data-i="'+i+'" '+(t.count!==7||S.phase==='running'||S.records[i]?'disabled':'')+'>START</button></div></div>').join('')+ranks();op.querySelectorAll('[data-cmd]').forEach(b=>b.onclick=()=>{if(b.dataset.cmd==='reset'&&!confirm('모든 참가자와 기록을 초기화합니까?'))return;send({type:b.dataset.cmd,team:+b.dataset.i})})}}
+}
+$('#fs').onclick=()=>{if(document.fullscreenElement)document.exitFullscreen?.();else document.documentElement.requestFullscreen?.().catch(()=>{})};
+$('#back').onclick=()=>{practice=null;cam=null;uiKey='';updateUI()};$('#audio').onclick=()=>{muted=!muted;$('#audio').textContent=muted?'SOUND OFF':'SOUND ON';if(audioCtx){if(muted)audioCtx.suspend();else audioCtx.resume()}else if(!muted)initAudio()};
+function initAudio(){if(audioCtx||muted)return;try{audioCtx=new (window.AudioContext||window.webkitAudioContext)();let a=audioCtx.createOscillator(),g=audioCtx.createGain(),f=audioCtx.createBiquadFilter();a.type='sawtooth';a.frequency.value=44;f.type='lowpass';f.frequency.value=68;g.gain.value=.025;a.connect(f).connect(g).connect(audioCtx.destination);a.start();ambient=a}catch(e){}}
+document.addEventListener('pointerdown',()=>{initAudio();if(!muted)audioCtx?.resume()},{once:true});
+function sound(kind){if(!audioCtx||muted)return;let d=kind==='foot'?.09:kind==='item'?.32:.65, n=Math.floor(audioCtx.sampleRate*d),b=audioCtx.createBuffer(1,n,audioCtx.sampleRate),a=b.getChannelData(0);for(let i=0;i<n;i++)a[i]=(Math.random()*2-1)*Math.exp(-i/n*5);let src=audioCtx.createBufferSource(),f=audioCtx.createBiquadFilter(),g=audioCtx.createGain();src.buffer=b;f.type='bandpass';f.frequency.value=kind==='foot'?220:kind==='item'?1700:1100;g.gain.value=kind==='foot'?.12:kind==='item'?.16:.32;src.connect(f).connect(g).connect(audioCtx.destination);src.start()}
+const face='<svg viewBox="0 0 300 340"><defs><radialGradient id="skin"><stop stop-color="#b8b8a1"/><stop offset=".65" stop-color="#777e72"/><stop offset="1" stop-color="#111714"/></radialGradient><radialGradient id="hole"><stop stop-color="#000"/><stop offset=".7" stop-color="#100604"/><stop offset="1" stop-color="#69534a"/></radialGradient></defs><path d="M35 120Q18 14 150 8Q280 8 266 122L282 300 213 260 70 274 18 320Z" fill="#151512"/><path d="M76 74Q150 17 224 74L233 162Q229 209 198 252L150 311 101 252Q65 205 67 153Z" fill="url(#skin)" stroke="#242a24" stroke-width="3"/><path d="M79 124Q114 96 137 139L122 176Q87 188 78 156Z M164 139Q189 96 220 124L222 156Q211 188 177 176Z" fill="url(#hole)"/><path d="M144 155L128 199 150 207 169 197 155 155" fill="#47483e"/><path d="M110 221Q149 195 191 220L184 269Q151 301 119 269Z" fill="#100b0a"/><path d="M120 224L128 242 139 227 149 245 160 226 171 242 182 222" fill="#c9bdaa"/><path d="M87 190L100 225M209 192L196 228M97 89L126 109M204 88L174 109" stroke="#44443b" stroke-width="4" fill="none"/></svg>';
+const hand='<svg viewBox="0 0 300 340"><path d="M90 330L99 247 57 190 26 121Q19 103 32 99Q44 96 55 117L86 162 65 47Q65 26 78 26Q90 26 97 46L122 135 119 17Q120 0 135 4Q149 7 149 25L160 132 185 27Q190 10 204 14Q217 19 212 38L193 149 233 72Q245 55 256 65Q269 76 258 99L224 192Q235 230 206 264L198 340Z" fill="#969181" stroke="#443d34" stroke-width="8"/><path d="M102 177Q150 158 199 183M111 195Q139 232 187 201M125 253L181 263" fill="none" stroke="#50493f" stroke-width="6"/></svg>';
+function scare(k){if(k==='shield'){sound('item');notice.textContent='SHIELD BLOCKED';return}let e=$('#scare');e.innerHTML=k==='hand'?hand:face;e.classList.remove('hidden');sound('scare');setTimeout(()=>e.classList.add('hidden'),700)}
+function input(){let x=(keys.ArrowRight||keys.d?1:0)-(keys.ArrowLeft||keys.a?1:0),y=(keys.ArrowDown||keys.s?1:0)-(keys.ArrowUp||keys.w?1:0);return x||y?[x,y]:[dx,dy]}
+addEventListener('keydown',e=>{keys[e.key]=true;if(e.key.startsWith('Arrow'))e.preventDefault()});addEventListener('keyup',e=>keys[e.key]=false);addEventListener('blur',()=>{keys={};dx=dy=0});
+let pointer=null;function stickMove(e){let r=stick.getBoundingClientRect(),x=e.clientX-r.left-r.width/2,y=e.clientY-r.top-r.height/2,d=Math.max(1,Math.hypot(x,y)/43);dx=x/d/43;dy=y/d/43;knob.style.transform='translate('+dx*43+'px,'+dy*43+'px)'}
+stick.onpointerdown=e=>{pointer=e.pointerId;stick.setPointerCapture(pointer);stickMove(e)};stick.onpointermove=e=>{if(pointer===e.pointerId)stickMove(e)};function release(){pointer=null;dx=dy=0;knob.style.transform=''}stick.onpointerup=stick.onpointercancel=stick.onlostpointercapture=release;
+setInterval(()=>{let [x,y]=input();if(!practice&&S.me&&S.phase==='running'&&S.me.team===S.active)send({type:'move',x,y})},50);
+async function startPractice(){try{let world=await fetch('/practice').then(r=>r.json()),[x,y]=world.starts[0];practice={world,me:{x,y,angle:0,light:0,boost:0,shield:0,deaths:0},mobs:[],start:performance.now(),spawn:0};cam=null;updateUI()}catch(e){notice.textContent='Practice unavailable'}}
+function valid(g,x,y){return [-.19,.19].every(a=>[-.19,.19].every(b=>g[Math.floor(y+b)]?.[Math.floor(x+a)]===0))}
+function practiceStep(dt){let p=practice.me,w=practice.world,[x,y]=input(),d=Math.max(1,Math.hypot(x,y)),speed=3*(p.boost>0?1.45:1);if(valid(w.grid,p.x+x/d*speed*dt,p.y))p.x+=x/d*speed*dt;if(valid(w.grid,p.x,p.y+y/d*speed*dt))p.y+=y/d*speed*dt;if(x||y)p.angle=Math.atan2(y,x);for(let k of ['boost','light','shield'])p[k]=Math.max(0,p[k]-dt);for(let i=w.items.length-1;i>=0;i--){let it=w.items[i];if(Math.hypot(p.x-it.x,p.y-it.y)<.45){w.items.splice(i,1);if(it.kind<3)p[['light','boost','shield'][it.kind]]=9;else scare(it.kind===4?'hand':'prank');sound('item')}}if(Math.hypot(p.x-w.exit[0],p.y-w.exit[1])<.45){notice.textContent='TRAINING COMPLETE · '+fmt((performance.now()-practice.start)/1000);practice=null;uiKey='';updateUI();return}
+ practice.spawn+=dt;if(practice.spawn>8&&practice.mobs.length===0){let cells=[];w.grid.forEach((row,j)=>row.forEach((v,i)=>{if(!v&&Math.hypot(p.x-i-.5,p.y-j-.5)>4&&Math.hypot(p.x-i-.5,p.y-j-.5)<8)cells.push([i+.5,j+.5])}));if(cells.length){let [x,y]=cells[Math.floor(Math.random()*cells.length)];practice.mobs.push({x,y,angle:0})}}
+ for(let m of practice.mobs){let tx=Math.floor(p.x),ty=Math.floor(p.y),q=[[tx,ty]],dist=new Map([[tx+','+ty,0]]);for(let n=0;n<q.length;n++){let [a,b]=q[n];for(let [u,v] of [[1,0],[-1,0],[0,1],[0,-1]]){let i=a+u,j=b+v,k=i+','+j;if(w.grid[j]?.[i]===0&&!dist.has(k)){dist.set(k,dist.get(a+','+b)+1);q.push([i,j])}}}let a=Math.floor(m.x),b=Math.floor(m.y),opts=[[a+1,b],[a-1,b],[a,b+1],[a,b-1]].filter(([i,j])=>dist.has(i+','+j)).sort((u,v)=>dist.get(u.join(','))-dist.get(v.join(',')));if(opts.length){let [i,j]=opts[0],xx=i+.5-m.x,yy=j+.5-m.y,l=Math.max(.01,Math.hypot(xx,yy));if(valid(w.grid,m.x+xx/l*dt*1.8,m.y))m.x+=xx/l*dt*1.8;if(valid(w.grid,m.x,m.y+yy/l*dt*1.8))m.y+=yy/l*dt*1.8;m.angle=Math.atan2(yy,xx)}if(Math.hypot(m.x-p.x,m.y-p.y)<.5){if(p.shield>0)p.shield=0;else{[p.x,p.y]=w.starts[0];p.deaths++;scare('caught')}practice.mobs=[];practice.spawn=0;break}}
+}
+function resize(){let d=Math.min(devicePixelRatio||1,2);W=innerWidth;H=innerHeight;C.width=W*d;C.height=H*d;ctx.setTransform(d,0,0,d,0,0)}addEventListener('resize',resize);resize();
+function rnd(seed){return ()=>{seed=(seed*1664525+1013904223)>>>0;return seed/4294967296}}
+function texture(seed,wall){let c=document.createElement('canvas');c.width=c.height=128;let x=c.getContext('2d'),r=rnd(seed),im=x.createImageData(128,128);for(let j=0;j<128;j++)for(let i=0;i<128;i++){let n=(r()-.5)*26+Math.sin(i*.07+j*.045)*5+Math.sin(j*.17)*3,k=(i+j*128)*4,v=(wall?54:43)+n;im.data.set([v*.94,v*1.03,v,255],k)}x.putImageData(im,0,0);for(let k=0;k<30;k++){let a=r()*128,b=r()*128,g=x.createRadialGradient(a,b,0,a,b,8+r()*24);g.addColorStop(0,k%3?'#03060544':'#704d3538');g.addColorStop(1,'#0000');x.fillStyle=g;x.fillRect(0,0,128,128)}x.strokeStyle='#0b1010a0';x.lineWidth=1.2;for(let k=0;k<5;k++){let a=r()*128,b=r()*128;x.beginPath();x.moveTo(a,b);for(let i=0;i<5;i++){a+=(r()-.5)*30;b+=(r()-.5)*30;x.lineTo(a,b)}x.stroke()}if(wall){x.fillStyle='#080b0c';x.fillRect(0,0,128,3);x.fillStyle='#92968a77';x.fillRect(0,4,128,2)}else{x.strokeStyle='#111719';x.strokeRect(0,0,128,128);x.strokeStyle='#67736b40';x.strokeRect(2,2,124,124)}return c}
+const floors=Array.from({length:8},(_,i)=>texture(i+20,false)),walls=Array.from({length:8},(_,i)=>texture(i+90,true));
+function ellipse(x,y,rx,ry,fill){ctx.fillStyle=fill;ctx.beginPath();ctx.ellipse(x,y,rx,ry,0,0,Math.PI*2);ctx.fill()}
+function limb(x,y,x2,y2,w,col){ctx.strokeStyle=col;ctx.lineWidth=w;ctx.lineCap='round';ctx.beginPath();ctx.moveTo(x,y);ctx.lineTo(x2,y2);ctx.stroke()}
+function human(p,t,scale,monster=false){ctx.save();ctx.translate(p.x*t,p.y*t);ctx.scale(t/48,t/48);ctx.rotate((p.angle||0)+Math.PI/2);let walk=Math.sin(performance.now()*.013+(p.x+p.y)*2)*5*scale;ellipse(3,5,13,15,'#0008');if(monster){limb(-5,5,-12,18+walk,5,'#504d44');limb(5,5,12,18-walk,5,'#504d44');limb(-8,-3,-15,-14+walk,5,'#70675b');limb(8,-3,15,-14-walk,5,'#70675b');ellipse(0,1,10,14,'#32342e');ellipse(0,-8,8,10,'#9b9584');ellipse(-3,-10,2,3,'#12130f');ellipse(3,-10,2,3,'#12130f');ellipse(0,-4,3,4,'#211511');ctx.restore();return}
+ limb(-4,6,-5,13+walk,7,'#28343a');limb(4,6,5,13-walk,7,'#28343a');limb(-5,13+walk,-5,18+walk,6,'#111719');limb(5,13-walk,5,18-walk,6,'#111719');
+ let g=ctx.createLinearGradient(-12,0,12,0);g.addColorStop(0,'#303f3e');g.addColorStop(.5,'#738077');g.addColorStop(1,'#283536');ctx.fillStyle=g;ctx.beginPath();ctx.moveTo(-11,-5);ctx.quadraticCurveTo(-14,4,-7,10);ctx.lineTo(7,10);ctx.quadraticCurveTo(14,4,11,-5);ctx.closePath();ctx.fill();limb(-10,-3,-13,5-walk,6,'#4e5e57');limb(10,-3,12,-10+walk,6,'#5e6d63');ellipse(12,-11+walk,3,3,'#ae9277');ctx.fillStyle='#c2c6ad';ctx.fillRect(9,-18+walk,6,5);ellipse(0,-7,7,8,'#ac947c');ellipse(0,-9,7,5,'#302b27');ctx.strokeStyle='#202c2c';ctx.lineWidth=2;ctx.strokeRect(-5,0,10,9);ctx.restore()}
+function floorMap(w,t){let g=w.grid;for(let y=0;y<g.length;y++)for(let x=0;x<g[y].length;x++){if(g[y][x])continue;let a=x*t,b=y*t,tex=floors[(x*3+y*5)%8];ctx.drawImage(tex,a,b,t+.3,t+.3);if((x*17+y*31)%13===0){ctx.fillStyle='#160e0b55';ctx.beginPath();ctx.ellipse(a+t*.6,b+t*.4,t*.25,t*.11,.4,0,7);ctx.fill()}if((x+y*13)%29===0){ctx.fillStyle='#151c1c';ctx.fillRect(a+t*.2,b+t*.18,t*.6,t*.12);ctx.strokeStyle='#77766a';ctx.lineWidth=1;ctx.strokeRect(a+t*.2,b+t*.18,t*.6,t*.12)}}
+ for(let y=0;y<g.length;y++)for(let x=0;x<g[y].length;x++){if(!g[y][x])continue;let a=x*t,b=y*t,h=t*.22;ctx.fillStyle='#0009';ctx.fillRect(a+3,b+h,t,t);ctx.drawImage(walls[(x+y*3)%8],a,b,t+.4,t+.4);if(g[y+1]?.[x]===0){let z=ctx.createLinearGradient(0,b+t-h,0,b+t+h);z.addColorStop(0,'#52605b');z.addColorStop(.2,'#29332f');z.addColorStop(1,'#101616');ctx.fillStyle=z;ctx.fillRect(a,b+t-h,t,h);ctx.fillStyle='#8e978755';ctx.fillRect(a,b+t-h,t,1.4)}if(g[y]?.[x+1]===0){ctx.fillStyle='#111a1acc';ctx.fillRect(a+t*.87,b,t*.13,t)}ctx.fillStyle='#77827733';ctx.fillRect(a,b,t,1)}
+}
+function visibility(g,p,a,max){let x=p.x,y=p.y,dx=Math.cos(a),dy=Math.sin(a);for(let d=.035;d<max;d+=.055){let xx=x+dx*d,yy=y+dy*d;if(g[Math.floor(yy)]?.[Math.floor(xx)]!==0)return d+.018}return max}
+function polyLight(g,p,t){let radius=p.light>0?7.8:4.8;ctx.beginPath();for(let i=0;i<=240;i++){let a=i*Math.PI*2/240,rel=Math.atan2(Math.sin(a-p.angle),Math.cos(a-p.angle)),range=Math.abs(rel)<.65?radius:1.65+(p.light>0?1.0:0),d=visibility(g,p,a,range);let x=(p.x+Math.cos(a)*d)*t,y=(p.y+Math.sin(a)*d)*t;i?ctx.lineTo(x,y):ctx.moveTo(x,y)}ctx.closePath();ctx.clip()}
+function objects(w,t,mobs,players,me){let [x,y]=w.exit;ctx.fillStyle='#13382b';ctx.fillRect((x-.38)*t,(y-.38)*t,t*.76,t*.76);ctx.strokeStyle='#72b9a2';ctx.lineWidth=2;ctx.strokeRect((x-.38)*t,(y-.38)*t,t*.76,t*.76);ctx.fillStyle='#c2ead1';ctx.font='bold '+Math.max(9,t*.17)+'px monospace';ctx.textAlign='center';ctx.fillText('EXIT',x*t,y*t+3);for(let it of w.items){let a=it.x*t,b=it.y*t,c=['#eacb7c','#82c8d8','#8cc8a3','#b18dc5','#c57a73'][it.kind],r=t*.15;let gl=ctx.createRadialGradient(a,b,1,a,b,r*3);gl.addColorStop(0,c+'aa');gl.addColorStop(1,c+'00');ctx.fillStyle=gl;ctx.fillRect(a-r*3,b-r*3,r*6,r*6);ctx.fillStyle='#182421';ctx.strokeStyle=c;ctx.lineWidth=1.2;ctx.beginPath();ctx.moveTo(a,b-r);ctx.lineTo(a+r,b);ctx.lineTo(a,b+r);ctx.lineTo(a-r,b);ctx.closePath();ctx.fill();ctx.stroke();ctx.fillStyle=c;ctx.font='bold '+Math.max(8,t*.18)+'px monospace';ctx.fillText(['L','S','+','?','!'][it.kind],a,b+t*.06)}for(let m of mobs)human(m,t,1,true);for(let p of players){human(p,t,1);ctx.fillStyle='#e0e3ce';ctx.font='11px sans-serif';ctx.fillText(p.name,p.x*t,p.y*t-t*.38)}if(me)human(me,t,(Math.hypot(...input())>.1?1:0))}
+function vignette(){let g=ctx.createRadialGradient(W*.5,H*.48,Math.min(W,H)*.18,W*.5,H*.5,Math.max(W,H)*.65);g.addColorStop(0,'#0000');g.addColorStop(1,'#000e');ctx.fillStyle=g;ctx.fillRect(0,0,W,H)}
+function backdrop(){ctx.fillStyle='#080d0d';ctx.fillRect(0,0,W,H);let g=ctx.createRadialGradient(W*.5,H*.38,10,W*.5,H*.4,W*.75);g.addColorStop(0,'#39403b');g.addColorStop(.48,'#1a2523');g.addColorStop(1,'#030607');ctx.fillStyle=g;ctx.fillRect(0,0,W,H);let vanX=W*.5,vanY=H*.35;for(let k=0;k<10;k++){let z=1-k*.095,a=W*.5*z,b=H*.65*z;ctx.strokeStyle='rgba(90,103,93,'+(.25*z)+')';ctx.lineWidth=8*z;ctx.strokeRect(vanX-a,vanY-b*.7,a*2,b*1.7);ctx.fillStyle='#02060544';ctx.fillRect(vanX-a,vanY-b*.7,a*.13,b*1.7);ctx.fillRect(vanX+a*.87,vanY-b*.7,a*.13,b*1.7)}ctx.strokeStyle='#82938420';ctx.lineWidth=1;for(let i=-10;i<=10;i++){ctx.beginPath();ctx.moveTo(vanX,vanY);ctx.lineTo(vanX+i*W*.23,H);ctx.stroke()}for(let i=0;i<7;i++){let y=vanY+Math.pow(i/6,2)*(H-vanY);ctx.beginPath();ctx.moveTo(0,y);ctx.lineTo(W,y);ctx.stroke()}let f=ctx.createRadialGradient(vanX,vanY+H*.1,0,vanX,vanY+H*.1,H*.35);f.addColorStop(0,'#b0b8a122');f.addColorStop(1,'#0000');ctx.fillStyle=f;ctx.fillRect(0,0,W,H);vignette()}
+function frame(now){let dt=Math.min(.05,(now-last)/1000);last=now;if(practice)practiceStep(dt);let me=practice?.me||(role==='player'&&S.me?.team===S.active?S.me:null),w=practice?.world||S.world,playing=!!practice||S.phase==='running';let spec=role!=='player'&&playing&&w;ctx.clearRect(0,0,W,H);ctx.fillStyle='#020404';ctx.fillRect(0,0,W,H);
+ if(w&&playing&&(me||spec)){let t=spec?Math.min((W-(role==='admin'&&W>700?350:20))/w.grid.length,(H-90)/w.grid.length):Math.min(72,Math.max(42,Math.min(W,H)/8.5));let cx=spec?(W-(role==='admin'&&W>700?350:0)-t*w.grid.length)/2:W/2-me.x*t,cy=spec?(H-t*w.grid.length)/2+20:H/2-me.y*t;
+ if(me){if(!cam||lastWorld!==w.theme||Math.hypot(cam.x-cx,cam.y-cy)>t*4)cam={x:cx,y:cy};else{cam.x+=(cx-cam.x)*Math.min(1,dt*15);cam.y+=(cy-cam.y)*Math.min(1,dt*15)}cx=cam.x;cy=cam.y;lastWorld=w.theme}
+ ctx.save();ctx.translate(cx,cy);if(me){polyLight(w.grid,me,t)}floorMap(w,t);objects(w,t,practice?.mobs||S.mobs||[],spec?S.players||[]:[],me);if(me){let x=me.x*t,y=me.y*t,g=ctx.createRadialGradient(x,y,t*.4,x,y,t*(me.light>0?8:5));g.addColorStop(0,'#c6d8c015');g.addColorStop(.45,'#0001');g.addColorStop(1,'#000e');ctx.fillStyle=g;ctx.fillRect(x-t*8,y-t*8,t*16,t*16)}ctx.restore();if(me){vignette();let [x,y]=input();if(Math.hypot(x,y)>.15&&now-lastFoot>320){sound('foot');lastFoot=now}}if(spec){ctx.fillStyle='#b1b7a8';ctx.font='16px monospace';ctx.textAlign='left';ctx.fillText(w.theme+' / '+names[S.active],18,72)}
+ }else backdrop();
+ $('#clock').textContent=fmt(practice?(now-practice.start)/1000:S.elapsed||0);requestAnimationFrame(frame)}
+connect();updateUI();requestAnimationFrame(frame);
+</script></body></html>"""
+
+async def index(req):return web.Response(text=HTML,content_type='text/html')
+async def health(req):return web.json_response({'ok':True,'version':'2.0.0','maps':5,'capacity':70})
+async def qr(req):
+    url=os.getenv('PUBLIC_URL') or ('https://'+req.host if req.headers.get('X-Forwarded-Proto')=='https' else str(req.url.origin()))
+    im=qrcode.make(url);b=io.BytesIO();im.save(b,format='PNG');return web.Response(body=b.getvalue(),content_type='image/png')
+async def practice(req):return web.json_response(clone(MAPS[random.randrange(5)]))
+async def ws(req):
+    a=req.app['arena'];sock=web.WebSocketResponse(heartbeat=25,max_msg_size=4096);await sock.prepare(req)
+    role=None;pid=None
+    try:
+        async for msg in sock:
+            if msg.type!=web.WSMsgType.TEXT:continue
+            try:
+                m=json.loads(msg.data);kind=m.get('type')
+                if kind=='hello':
+                    r=m.get('role','player')
+                    if r=='admin' and (not os.getenv('MAZE_PIN') or not secrets.compare_digest(str(m.get('pin','')),os.getenv('MAZE_PIN'))):
+                        await sock.send_json({'type':'error','message':'Invalid operator PIN','auth':True});continue
+                    role=r if r in ('admin','screen') else 'player'
+                    if role=='player' and m.get('token') in a.players and not a.players[m['token']]['cpu']:
+                        pid=m['token'];a.players[pid]['online']=True
+                    a.sockets[sock]=(role,pid);await sock.send_json({'type':'state','data':a.snapshot(role,pid)})
+                elif role=='player' and kind=='join':
+                    if pid in a.players:raise ValueError('Already joined')
+                    name=str(m.get('name','')).strip();t=int(m.get('team',-1))
+                    if not name or not 0<=t<10:raise ValueError('Invalid name or team')
+                    pid=a.new(name,t);a.players[pid]['online']=True;a.sockets[sock]=(role,pid);await sock.send_json({'type':'joined','token':pid})
+                elif role=='player' and kind=='move' and pid in a.players:
+                    p=a.players[pid];x=float(m.get('x',0));y=float(m.get('y',0))
+                    if math.isfinite(x) and math.isfinite(y):p.update(dx=max(-1,min(1,x)),dy=max(-1,min(1,y)),last=time.monotonic())
+                elif role=='admin':
+                    t=int(m.get('team',-1)) if m.get('team') is not None else -1
+                    if kind in ('cpu','start') and not 0<=t<10:raise ValueError('Invalid team')
+                    if kind=='cpu':a.new('CPU '+str(a.counts(t)+1),t,True)
+                    elif kind=='start':a.begin(t)
+                    elif kind=='stop':a.finish()
+                    elif kind=='lobby':a.lobby()
+                    elif kind=='reset':a.reset()
+            except (ValueError,TypeError,KeyError,AttributeError) as e:await sock.send_json({'type':'error','message':str(e)})
+    finally:
+        a.sockets.pop(sock,None)
+        if pid in a.players and not any(v[1]==pid for v in a.sockets.values()):a.players[pid]['online']=False;a.players[pid]['dx']=a.players[pid]['dy']=0
+    return sock
+async def loop(app):
+    a=app['arena'];last=time.monotonic();n=0
+    while True:
+        await asyncio.sleep(.05);now=time.monotonic();a.step(min(.1,now-last));last=now;n+=1
+        if n%2==0:
+            async def push(sock,role,pid):
+                try:await asyncio.wait_for(sock.send_json({'type':'state','data':a.snapshot(role,pid)}),.3)
+                except Exception:a.sockets.pop(sock,None)
+            await asyncio.gather(*(push(s,r,p) for s,(r,p) in list(a.sockets.items())))
+async def lifecycle(app):
+    task=asyncio.create_task(loop(app));yield;task.cancel()
+    try:await task
+    except asyncio.CancelledError:pass
+def app():
+    a=web.Application();a['arena']=Arena();a.add_routes([web.get('/',index),web.get('/health',health),web.get('/qr',qr),web.get('/practice',practice),web.get('/ws',ws)]);a.cleanup_ctx.append(lifecycle);return a
+async def test():
+    from aiohttp.test_utils import TestServer,TestClient
+    os.environ['MAZE_PIN']='test-pin'
+    for w in MAPS:
+        g=w['grid'];d=distances(g,tuple(map(int,w['exit'])))
+        assert all(tuple(map(int,p)) in d for p in w['starts'])
+        assert len({tuple(p) for p in w['starts']})==7
+    a=app()
+    async with TestClient(TestServer(a)) as c:
+        assert (await (await c.get('/health')).json())['capacity']==70
+        assert (await c.get('/')).status==200
+        assert (await c.get('/qr')).status==200
+        assert (await c.get('/practice')).status==200
+        admin=await c.ws_connect('/ws');await admin.send_json({'type':'hello','role':'admin','pin':'test-pin'});assert (await admin.receive_json())['type']=='state'
+        screen=await c.ws_connect('/ws');await screen.send_json({'type':'hello','role':'screen'})
+        clients=[]
+        for t in range(10):
+            for i in range(7):
+                s=await c.ws_connect('/ws');await s.send_json({'type':'hello','role':'player'});await s.send_json({'type':'join','name':str(t)+'-'+str(i),'team':t});clients.append(s)
+                while True:
+                    m=await s.receive_json()
+                    if m['type']=='joined':break
+        arena=a['arena'];assert len(arena.players)==70;assert sorted(arena.assignment)==[0,0,1,1,2,2,3,3,4,4]
+        await admin.send_json({'type':'start','team':0});await asyncio.sleep(.15);assert arena.phase=='running'
+        pid,p=next(iter(arena.players.items()));private=arena.snapshot('player',pid);assert 'players' not in private and 'starts' not in private['world'];assert len(arena.snapshot('screen')['players'])==7
+        p['x'],p['y']=arena.world['exit'];arena.step(.05);assert arena.phase=='finished' and arena.records[0]['winner']==p['name']
+        arena.lobby();arena.reset();assert not arena.players and not arena.records
+        await asyncio.gather(*(s.close() for s in clients),admin.close(),screen.close())
+    print('PASS: five reachable maps, 70 WebSocket players, 10 teams, paired maps, admin start, private position, finish, reset, HTTP/QR')
+if __name__=='__main__':
+    if '--test' in sys.argv:asyncio.run(test())
+    else:web.run_app(app(),host='0.0.0.0',port=int(os.getenv('PORT','10000')))
