@@ -7,6 +7,10 @@ TEAMS=['RED','BLUE','GREEN','YELLOW','PURPLE','ORANGE','PINK','CYAN','WHITE','BL
 COLORS=['#e85b59','#629cfc','#60c895','#edc15d','#b58af5','#f18d4e','#e68cb1','#66d9de','#dddfe7','#8d96a8']
 THEMES=['WARD 09','SUBLEVEL 4','ASHEN HOTEL','THE MORGUE','BLACKSITE']
 N=31
+ENEMY_TYPES=['doctor','worker','suit','spirit','mutant']
+ENEMY_LABELS={'doctor':'DOCTOR','worker':'WORKER','suit':'HOTEL GHOST','spirit':'MORGUE SPIRIT','mutant':'MUTANT'}
+INITIAL_ENEMIES=7
+MAX_ENEMIES=10
 DIR=[(1,0),(-1,0),(0,1),(0,-1)]
 def maze(seed):
     r=random.Random(seed); g=[[1]*N for _ in range(N)]; g[1][1]=0; stack=[(1,1)]
@@ -70,7 +74,7 @@ class Arena:
         if pid is not None:self.players.pop(pid)
     def begin(self,t):
         if self.phase=='running' or t in self.records or self.counts(t)!=7:raise ValueError('Exactly 7 members required; recorded teams cannot replay.')
-        self.active=t;self.phase='running';self.start=time.monotonic();self.world=clone(MAPS[self.assignment[t]]);self.rng=random.Random(9817+self.assignment[t]);self.mobs=[];self.winner=None;self.next_mob=self.start+5
+        self.active=t;self.phase='running';self.start=time.monotonic();self.world=clone(MAPS[self.assignment[t]]);self.rng=random.Random(9817+self.assignment[t]);self.mobs=[];self.winner=None;self.next_mob=self.start+5;self.initial_wave=False
         for p in self.players.values():
             if p['team']==t:
                 p.pop('way',None)
@@ -94,8 +98,8 @@ class Arena:
         if self.valid(x,p['y']):p['x']=x
         if self.valid(p['x'],y):p['y']=y
         if abs(dx)+abs(dy)>.05:p['angle']=math.atan2(dy,dx)
-    def next_step(self,p,target):
-        s=(int(p['x']),int(p['y']));g=self.world['grid'];d=distances(g,target)
+    def next_step(self,p,target,field=None):
+        s=(int(p['x']),int(p['y']));g=self.world['grid'];d=field if field is not None else distances(g,target)
         # Center in a cell before turning at a corner.
         cx,cy=s[0]+.5,s[1]+.5
         if abs(cx-p['x'])>.10 or abs(cy-p['y'])>.10:
@@ -131,22 +135,35 @@ class Arena:
                     elif k==4:self.event(p,'prank')
                     else:self.event(p,'hands')
             if math.hypot(p['x']-ex[0],p['y']-ex[1])<.43:self.finish(p);return
-        if now>=self.next_mob and len(self.mobs)<3:
-            cells=[(x+.5,y+.5) for y,row in enumerate(self.world['grid']) for x,v in enumerate(row) if not v and all(math.hypot(x+.5-p['x'],y+.5-p['y'])>5 for p in ps)]
-            if cells:
-                x,y=self.rng.choice(cells);self.mobs.append({'x':x,'y':y,'angle':0,'chase':0,'speed':1.55,'trail':[],'target_slot':None,'last_mark':now})
-            self.next_mob=now+18
+        living=[p for p in ps if not p['dead_until']]
+        fields={p['slot']:distances(self.world['grid'],(int(p['x']),int(p['y']))) for p in living} if living and (self.mobs or now>=self.next_mob) else {}
+        if now>=self.next_mob and len(self.mobs)<MAX_ENEMIES and living:
+            g=self.world['grid'];wave=INITIAL_ENEMIES if not self.initial_wave else 1
+            self.initial_wave=True
+            cells=[(x,y) for y,row in enumerate(g) for x,v in enumerate(row) if not v and all(math.hypot(x+.5-p['x'],y+.5-p['y'])>=3 for p in living) and math.hypot(x+.5-ex[0],y+.5-ex[1])>=2]
+            for j in range(min(wave,MAX_ENEMIES-len(self.mobs))):
+                target=living[j%len(living)];field=fields[target['slot']]
+                available=[(x,y) for x,y in cells if all(math.hypot(x+.5-m['x'],y+.5-m['y'])>=2.5 for m in self.mobs)]
+                if not available:break
+                preferred=[q for q in available if 8<=field.get(q,999)<=18]
+                pool=preferred or sorted(available,key=lambda q:abs(field.get(q,999)-13))[:12]
+                x,y=self.rng.choice(pool)
+                self.mobs.append({'id':len(self.mobs),'kind':ENEMY_TYPES[self.assignment[self.active]],'x':x+.5,'y':y+.5,'angle':0,'chase':0,'speed':1.55,'trail':[],'target_slot':target['slot'],'last_mark':now})
+            self.next_mob=now+20
+        assigned={}
         for m in self.mobs:
-            living=[p for p in ps if not p['dead_until']]
             if not living:continue
-            p=min(living,key=lambda p:math.hypot(p['x']-m['x'],p['y']-m['y']))
-            distance=math.hypot(p['x']-m['x'],p['y']-m['y'])
+            cell=(int(m['x']),int(m['y']))
+            # Prefer the nearest reachable player, with a soft crowd penalty to spread enemies.
+            p=min(living,key=lambda p:fields[p['slot']].get(cell,999)+assigned.get(p['slot'],0)*4-(2 if m.get('target_slot')==p['slot'] else 0))
+            assigned[p['slot']]=assigned.get(p['slot'],0)+1
+            distance=fields[p['slot']].get(cell,999)
             if m.get('target_slot')!=p['slot']:
                 m['target_slot']=p['slot'];m['chase']=0
             m['chase']=min(20,m.get('chase',0)+dt) if distance<9 else max(0,m.get('chase',0)-dt*1.5)
             m['speed']=chase_speed(m['chase'])
             if (int(m['x']),int(m['y']))==(int(p['x']),int(p['y'])):dx,dy=p['x']-m['x'],p['y']-m['y']
-            else:dx,dy=self.next_step(m,(int(p['x']),int(p['y'])))
+            else:dx,dy=self.next_step(m,(int(p['x']),int(p['y'])),fields[p['slot']])
             mag=math.hypot(dx,dy)
             if mag>.025:
                 step=min(1,mag/max(.001,m['speed']*dt));self.move(m,dx/mag*step,dy/mag*step,m['speed'],dt)
@@ -156,7 +173,7 @@ class Arena:
                 if not p['dead_until'] and math.hypot(p['x']-m['x'],p['y']-m['y'])<.52 and now>p['immune']:
                     if p['shield']>now:p['shield']=0;p['immune']=now+3;m['chase']=0;m['speed']=chase_speed(0);self.event(p,'shield')
                     else:
-                        p.update(dead_until=now+3,dx=0,dy=0,boost=0,light=0,shield=0);p['deaths']+=1;p.pop('way',None);m['chase']=0;m['speed']=chase_speed(0);self.event(p,'caught')
+                        p.update(dead_until=now+3,dx=0,dy=0,boost=0,light=0,shield=0);p['deaths']+=1;p.pop('way',None);m['chase']=0;m['speed']=chase_speed(0);self.event(p,'caught_'+m.get('kind',ENEMY_TYPES[self.assignment[self.active]]))
     def snapshot(self,role,pid=None):
         now=time.monotonic();p=self.players.get(pid);spectator=role in ('admin','screen')
         out={'phase':self.phase,'active':self.active,'records':self.records,'winner':self.winner,'elapsed':round(now-self.start,2) if self.phase=='running' else (self.records.get(self.active,{}).get('seconds') or 0),'teams':[{'name':t,'color':COLORS[i],'count':self.counts(i),'map':self.assignment[i] if spectator else None,'members':[{'name':q['name'],'cpu':q['cpu'],'online':q['online'],'slot':q['slot']} for q in self.players.values() if q['team']==i] if role=='admin' else []} for i,t in enumerate(TEAMS)]}
@@ -223,7 +240,7 @@ const face='<svg viewBox="0 0 480 540" xmlns="http://www.w3.org/2000/svg"><defs>
 function handArt(id){return '<svg viewBox="0 0 440 570" xmlns="http://www.w3.org/2000/svg"><defs><linearGradient id="'+id+'s" x1="0" y1=".2" x2="1" y2=".7"><stop stop-color="#1b2221"/><stop offset=".23" stop-color="#656b60"/><stop offset=".48" stop-color="#b1ac98"/><stop offset=".7" stop-color="#777b6f"/><stop offset="1" stop-color="#232a28"/></linearGradient><radialGradient id="'+id+'n"><stop stop-color="#b6b7a5"/><stop offset=".7" stop-color="#7b8274"/><stop offset="1" stop-color="#393f39"/></radialGradient><filter id="'+id+'r"><feTurbulence type="fractalNoise" baseFrequency=".075" numOctaves="4" seed="11" result="n"/><feColorMatrix in="n" type="saturate" values="0" result="g"/><feComposite in="g" in2="SourceGraphic" operator="in" result="c"/><feBlend in="SourceGraphic" in2="c" mode="multiply"/></filter></defs><g filter="url(#'+id+'r)"><path d="M17 570Q45 471 88 411Q102 386 92 351L39 267Q18 236 31 216Q45 199 62 216L115 275 100 225 57 108Q50 82 66 75Q82 65 94 93L144 204 123 53Q120 19 142 16Q164 14 169 47L193 192 207 31Q210 2 230 5Q250 9 248 39L239 202 283 79Q294 48 314 58Q332 66 319 97L283 235 341 173Q363 151 381 166Q395 181 373 205L307 297Q320 352 285 394L222 470 191 570Z" fill="url(#'+id+'s)" stroke="#252b27" stroke-width="3"/><path d="M63 89Q73 81 84 100L95 130Q83 142 70 137L60 108Z M137 30Q147 23 155 40L162 75Q147 84 137 75Z M220 18Q232 12 239 29L237 65Q224 72 214 64Z M300 68Q313 62 318 80L305 111Q291 114 284 104Z M354 172Q369 163 378 177L356 205Q342 203 339 193Z" fill="url(#'+id+'n)" stroke="#51574d" stroke-width="2"/><g stroke="#373f39" fill="none" stroke-linecap="round"><path d="M87 149Q102 144 112 133M105 178L126 170M145 99L171 94M150 119L176 115M212 88L241 90M210 112L240 115M278 133L305 143M269 158L294 168M322 214L345 233" stroke-width="4"/><path d="M113 280Q166 232 206 247Q249 256 268 287M121 309Q168 277 209 291Q249 306 279 287M122 328Q139 367 192 381Q229 380 255 350M161 279Q148 319 173 351M215 305Q208 345 190 368M132 415Q161 438 214 416M119 439Q159 460 209 438" stroke-width="5"/><path d="M104 525Q133 471 140 428T162 360M186 509Q169 458 182 413T228 350M118 394Q145 378 160 353M232 384Q255 348 256 315M176 257L177 219 166 174M233 258L226 218 226 146" stroke="#485658" stroke-width="3"/></g><path d="M17 570L54 475Q92 483 129 510L191 570Z" fill="#161b1a" opacity=".7"/></g></svg>'}
 let scareTimer=0,toastTimer=0;
 function reward(k){sound('item');let n=$('#reward'),labels={light:['✦','LIGHT BOOST','탐색 시야 범위 확대 · 15초'],speed:['ϟ','SPEED BOOST','이동 속도 증가 · 10초'],armor:['⛨','PROTECTION','괴물 공격 방어 · 20초'],sent:['✓','PRANK SENT','팀원에게 공포 효과 전달'],shield:['⛨','SHIELD BLOCKED','보호막으로 공격 방어']},v=labels[k];n.innerHTML='<b>'+v[0]+' '+v[1]+'</b><small>'+v[2]+'</small>';n.classList.remove('hidden');clearTimeout(toastTimer);toastTimer=setTimeout(()=>n.classList.add('hidden'),2400)}
-function scare(k){if(k==='respawn')return;if(['light','speed','armor','sent','shield','item'].includes(k)){reward(k==='item'?'light':k);return}let e=$('#scare');clearTimeout(scareTimer);e.classList.remove('handsMode','faceMode','deathMode');if(k==='caught'){e.classList.add('deathMode');e.innerHTML='<div class="deathGhost">'+face+'</div><div class="deathText"><b>YOU DIED</b><small>좀비에게 잡혔습니다 · 3초 후 부활</small></div>';e.classList.remove('hidden');sound('scare');scareTimer=setTimeout(()=>{e.classList.add('hidden');e.innerHTML=''},3000);return}let both=k==='hands'||k==='hand';e.classList.add(both?'handsMode':'faceMode');e.innerHTML=both?'<div class="hand leftHand">'+handArt('lh')+'</div><div class="hand rightHand">'+handArt('rh')+'</div>':face;e.classList.remove('hidden');sound('scare');scareTimer=setTimeout(()=>{e.classList.add('hidden');e.innerHTML=''},both?3300:1100)}
+function scare(k){if(k==='respawn')return;if(['light','speed','armor','sent','shield','item'].includes(k)){reward(k==='item'?'light':k);return}let e=$('#scare');clearTimeout(scareTimer);e.classList.remove('handsMode','faceMode','deathMode');if(k==='caught'||k.startsWith('caught_')){e.classList.add('deathMode');e.innerHTML='<div class="deathGhost">'+face+'</div><div class="deathText"><b>YOU DIED</b><small>괴물에게 잡혔습니다 · 3초 후 부활</small></div>';e.classList.remove('hidden');sound('scare');scareTimer=setTimeout(()=>{e.classList.add('hidden');e.innerHTML=''},3000);return}let both=k==='hands'||k==='hand';e.classList.add(both?'handsMode':'faceMode');e.innerHTML=both?'<div class="hand leftHand">'+handArt('lh')+'</div><div class="hand rightHand">'+handArt('rh')+'</div>':face;e.classList.remove('hidden');sound('scare');scareTimer=setTimeout(()=>{e.classList.add('hidden');e.innerHTML=''},both?3300:1100)}
 function input(){let x=(keys.ArrowRight||keys.d?1:0)-(keys.ArrowLeft||keys.a?1:0),y=(keys.ArrowDown||keys.s?1:0)-(keys.ArrowUp||keys.w?1:0);return x||y?[x,y]:[dx,dy]}
 addEventListener('keydown',e=>{keys[e.key]=true;if(e.key.startsWith('Arrow'))e.preventDefault()});addEventListener('keyup',e=>keys[e.key]=false);addEventListener('blur',()=>{keys={};dx=dy=0});
 let lastGrowl=0;let pointer=null;function stickMove(e){let r=stick.getBoundingClientRect(),x=e.clientX-r.left-r.width/2,y=e.clientY-r.top-r.height/2,d=Math.max(1,Math.hypot(x,y)/43);dx=x/d/43;dy=y/d/43;knob.style.transform='translate('+dx*43+'px,'+dy*43+'px)'}
@@ -232,7 +249,7 @@ setInterval(()=>{let [x,y]=input();if(!practice&&S.me&&S.phase==='running'&&S.me
 async function startPractice(){try{let world=await fetch('/practice',{cache:'no-store'}).then(r=>r.json());if(S.phase==='running'&&S.me?.team===S.active)return;clearEffects();release();let [x,y]=world.starts[0];practice={world,me:{x,y,angle:0,light:0,boost:0,shield:0,deaths:0,dead:0,immune:0},mobs:[],start:performance.now(),spawn:0};cam=null;updateUI()}catch(e){notice.textContent='Practice unavailable'}}
 function valid(g,x,y){return [-.19,.19].every(a=>[-.19,.19].every(b=>g[Math.floor(y+b)]?.[Math.floor(x+a)]===0))}
 function practiceStep(dt){let p=practice.me,w=practice.world;if(p.dead>0){p.dead=Math.max(0,p.dead-dt);if(p.dead===0){[p.x,p.y]=w.starts[0];p.immune=3;scare('respawn')}return}p.immune=Math.max(0,(p.immune||0)-dt);let [x,y]=input(),d=Math.max(1,Math.hypot(x,y)),speed=3*(p.boost>0?1.45:1);if(valid(w.grid,p.x+x/d*speed*dt,p.y))p.x+=x/d*speed*dt;if(valid(w.grid,p.x,p.y+y/d*speed*dt))p.y+=y/d*speed*dt;if(x||y)p.angle=Math.atan2(y,x);for(let k of ['boost','light','shield'])p[k]=Math.max(0,p[k]-dt);for(let i=w.items.length-1;i>=0;i--){let it=w.items[i];if(Math.hypot(p.x-it.x,p.y-it.y)<.45){w.items.splice(i,1);if(it.kind<3){p[['light','boost','shield'][it.kind]]=[15,10,20][it.kind];scare(['light','speed','armor'][it.kind])}else scare(it.kind===5?'hands':it.kind===3?(Math.random()<.5?'hands':'prank'):'prank')}}if(Math.hypot(p.x-w.exit[0],p.y-w.exit[1])<.45){notice.textContent='TRAINING COMPLETE · '+fmt((performance.now()-practice.start)/1000);practice=null;uiKey='';updateUI();return}
- practice.spawn+=dt;if(practice.spawn>8&&practice.mobs.length===0){let cells=[];w.grid.forEach((row,j)=>row.forEach((v,i)=>{if(!v&&Math.hypot(p.x-i-.5,p.y-j-.5)>4&&Math.hypot(p.x-i-.5,p.y-j-.5)<8)cells.push([i+.5,j+.5])}));if(cells.length){let [x,y]=cells[Math.floor(Math.random()*cells.length)];practice.mobs.push({x,y,angle:0,chase:0,speed:1.55,trail:[],mark:0})}}
+ practice.spawn+=dt;if(practice.spawn>8&&practice.mobs.length<3){let cells=[];w.grid.forEach((row,j)=>row.forEach((v,i)=>{if(!v&&Math.hypot(p.x-i-.5,p.y-j-.5)>4&&Math.hypot(p.x-i-.5,p.y-j-.5)<8)cells.push([i+.5,j+.5])}));if(cells.length){let [x,y]=cells[Math.floor(Math.random()*cells.length)];practice.mobs.push({x,y,kind:['doctor','worker','suit','spirit','mutant'][Math.floor(Math.random()*5)],angle:0,chase:0,speed:1.55,trail:[],mark:0});practice.spawn=0}}
  for(let m of practice.mobs){let near=Math.hypot(m.x-p.x,m.y-p.y)<9;m.chase=near?Math.min(20,m.chase+dt):Math.max(0,m.chase-dt*1.5);m.speed=Math.min(4.15,1.55+m.chase*.17);m.mark+=dt;if(m.mark>.27){m.trail.push([m.x,m.y]);if(m.trail.length>20)m.trail.shift();m.mark=0}let tx=Math.floor(p.x),ty=Math.floor(p.y),q=[[tx,ty]],dist=new Map([[tx+','+ty,0]]);for(let n=0;n<q.length;n++){let [a,b]=q[n];for(let [u,v] of [[1,0],[-1,0],[0,1],[0,-1]]){let i=a+u,j=b+v,k=i+','+j;if(w.grid[j]?.[i]===0&&!dist.has(k)){dist.set(k,dist.get(a+','+b)+1);q.push([i,j])}}}let a=Math.floor(m.x),b=Math.floor(m.y),opts=[[a+1,b],[a-1,b],[a,b+1],[a,b-1]].filter(([i,j])=>dist.has(i+','+j)).sort((u,v)=>dist.get(u.join(','))-dist.get(v.join(',')));if(opts.length){let [i,j]=opts[0],cx=a+.5,cy=b+.5,cell=a+','+b;let xx=i+.5-m.x,yy=j+.5-m.y;if(a===tx&&b===ty){xx=p.x-m.x;yy=p.y-m.y}else if(m.way!==cell&&Math.hypot(cx-m.x,cy-m.y)>.09){xx=cx-m.x;yy=cy-m.y}else{m.way=cell}let l=Math.max(.01,Math.hypot(xx,yy)),step=Math.min(l,dt*m.speed);if(valid(w.grid,m.x+xx/l*step,m.y))m.x+=xx/l*step;if(valid(w.grid,m.x,m.y+yy/l*step))m.y+=yy/l*step;m.angle=Math.atan2(yy,xx)}if(Math.hypot(m.x-p.x,m.y-p.y)<.5&&!p.immune){if(p.shield>0){p.shield=0;p.immune=3;scare('shield')}else{p.dead=3;p.boost=p.light=p.shield=0;p.deaths++;scare('caught')}practice.mobs=[];practice.spawn=0;break}}
 }
 function resize(){let d=Math.min(devicePixelRatio||1,2);W=innerWidth;H=innerHeight;C.width=W*d;C.height=H*d;ctx.setTransform(d,0,0,d,0,0)}addEventListener('resize',resize);resize();
@@ -376,7 +393,7 @@ connect();updateUI();requestAnimationFrame(frame);
 </script></body></html>"""
 
 async def index(req):return web.Response(text=HTML,content_type='text/html',headers={'Cache-Control':'no-store, max-age=0'})
-async def health(req):return web.json_response({'ok':True,'version':'2.6.0','maps':5,'capacity':70})
+async def health(req):return web.json_response({'ok':True,'version':'2.7.0','maps':5,'capacity':70})
 async def qr(req):
     url=os.getenv('PUBLIC_URL') or ('https://'+req.host if req.headers.get('X-Forwarded-Proto')=='https' else ('http://'+req.host))
     im=qrcode.make(url);b=io.BytesIO();im.save(b,format='PNG');return web.Response(body=b.getvalue(),content_type='image/png')
@@ -460,6 +477,13 @@ async def test():
     p['immune']=0;unit.mobs=[{'x':p['x'],'y':p['y'],'angle':0}];unit.step(.05);assert p['deaths']==1 and p['dead_until']>time.monotonic();old=(p['x'],p['y']);p['dx']=1;unit.step(.05);assert (p['x'],p['y'])==old
     p['dead_until']=time.monotonic()-.01;unit.step(.05);assert not p['dead_until'] and [p['x'],p['y']]==unit.world['starts'][0]
     unit.finish();assert unit.records[0]['seconds'] is None
+    for i,kind in enumerate(ENEMY_TYPES):
+        wave=Arena();wave.assignment[0]=i;wave.fill(0);wave.begin(0);wave.next_mob=0;wave.step(.05)
+        assert len(wave.mobs)==INITIAL_ENEMIES and all(m['kind']==kind for m in wave.mobs)
+        assert all(wave.valid(m['x'],m['y']) for m in wave.mobs)
+        for _ in range(5):wave.next_mob=0;wave.step(.05)
+        assert len(wave.mobs)==MAX_ENEMIES
+    print('PASS: five enemy types, seven-enemy initial wave, ten-enemy cap, valid spawn cells')
     testops=Arena();testops.fill(2);assert testops.counts(2)==7;testops.remove(2,3);assert testops.counts(2)==6;testops.fill(2);assert testops.counts(2)==7
     assert chase_speed(0)==1.55 and chase_speed(8)>chase_speed(2) and chase_speed(30)==4.15
     print('PASS: balanced pickups (18 helpful / 14 scare), accelerating pursuit, team capacity, light item, shield, monster catch, respawn, DNF')
