@@ -59,6 +59,36 @@ jobs:
                   player.locator('#back').click()
                   player.locator('#practiceMap').wait_for()
               assert len(images)==5
+              # Use a real training map with a test-only starting position in the corridor
+              # adjoining the exit, then walk the final tile through normal keyboard input.
+              import json
+              for i,theme in enumerate(themes):
+                  def near_exit(route):
+                      world=json.loads(urllib.request.urlopen(route.request.url).read())
+                      ex,ey=map(int,world['exit'])
+                      dx,dy=next((dx,dy) for dx,dy in [(1,0),(-1,0),(0,1),(0,-1)] if world['grid'][ey-dy][ex-dx]==0)
+                      world['starts'][0]=[ex-dx+.5,ey-dy+.5]
+                      world['items']=[]
+                      direction['key']={(1,0):'ArrowRight',(-1,0):'ArrowLeft',(0,1):'ArrowDown',(0,-1):'ArrowUp'}[(dx,dy)]
+                      route.fulfill(json=world)
+                  direction={}
+                  player.route('**/practice?map=*',near_exit)
+                  player.locator('#practiceMap').select_option(str(i))
+                  player.locator('#practice').click()
+                  player.locator('#stick').wait_for()
+                  player.wait_for_timeout(150)
+                  player.locator('#view').screenshot(path='exit-door-'+str(i+1)+'.png')
+                  player.keyboard.down(direction['key'])
+                  player.locator('#victory').get_by_text('ESCAPED!',exact=True).wait_for(timeout=5000)
+                  player.keyboard.up(direction['key'])
+                  player.locator('#victoryContinue').wait_for()
+                  player.wait_for_timeout(700)
+                  player.screenshot(path='escape-success-'+str(i+1)+'.png')
+                  assert player.locator('#victory').is_visible()
+                  player.locator('#victoryContinue').click()
+                  player.locator('#practiceMap').wait_for()
+                  player.unroute('**/practice?map=*',near_exit)
+              print('PASS: actual participant training movement into all five exits, victory overlay and continue button')
               player.locator('#name').fill('Browser Player')
               player.locator('#join button.primary').click()
               player.get_by_text('STANDBY / 대기 중').wait_for()
