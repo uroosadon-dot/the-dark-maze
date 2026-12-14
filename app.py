@@ -13,6 +13,7 @@ INITIAL_ENEMIES=7
 MAX_ENEMIES=10
 CALL_COOLDOWN=20
 CALL_DURATION=3
+BREAK_DURATION=1.2
 DIR=[(1,0),(-1,0),(0,1),(0,-1)]
 def maze(seed):
     r=random.Random(seed); g=[[1]*N for _ in range(N)]; g[1][1]=0; stack=[(1,1)]
@@ -45,7 +46,7 @@ def make_map(i):
     items=[p for p in cells if p not in starts and p!=e]; r.shuffle(items)
     # Fixed per-map randomization: both teams get the same balanced item layout.
     placed=[]
-    bag=[0]*7+[1]*5+[2]*5+[3]*5+[4]*4+[5]*5+[6]
+    bag=[0]*6+[1]*4+[2]*5+[3]*5+[4]*4+[5]*5+[6]+[7]*2
     r.shuffle(bag)
     for k,p in zip(bag,items):
         placed.append({'x':p[0]+.5,'y':p[1]+.5,'kind':k})
@@ -66,7 +67,7 @@ class Arena:
         pid=secrets.token_urlsafe(16)
         used={p['slot'] for p in self.players.values() if p['team']==t}
         slot=next(i for i in range(7) if i not in used)
-        self.players[pid]={'name':name[:24],'team':t,'slot':slot,'cpu':cpu,'online':cpu,'x':0,'y':0,'dx':0,'dy':0,'angle':0,'boost':0,'light':0,'shield':0,'overview':0,'call_ready':0,'immune':0,'dead_until':0,'event':None,'last':0,'deaths':0}
+        self.players[pid]={'name':name[:24],'team':t,'slot':slot,'cpu':cpu,'online':cpu,'x':0,'y':0,'dx':0,'dy':0,'angle':0,'boost':0,'light':0,'shield':0,'overview':0,'blocks':0,'breaking':None,'call_ready':0,'immune':0,'dead_until':0,'event':None,'last':0,'deaths':0}
         return pid
     def fill(self,t):
         if self.phase=='running' or t in self.records:raise ValueError('Team unavailable')
@@ -81,7 +82,7 @@ class Arena:
         for p in self.players.values():
             if p['team']==t:
                 p.pop('way',None)
-                p.update(x=self.world['starts'][p['slot']][0],y=self.world['starts'][p['slot']][1],dx=0,dy=0,boost=0,light=0,shield=0,overview=0,call_ready=0,immune=self.start+3,dead_until=0,event=None,last=0,deaths=0)
+                p.update(x=self.world['starts'][p['slot']][0],y=self.world['starts'][p['slot']][1],dx=0,dy=0,boost=0,light=0,shield=0,overview=0,blocks=0,breaking=None,call_ready=0,immune=self.start+3,dead_until=0,event=None,last=0,deaths=0)
     def finish(self,p=None):
         if self.phase!='running':return
         elapsed=round(time.monotonic()-self.start,3)
@@ -121,6 +122,19 @@ class Arena:
         self.calls=[v for v in self.calls if v['until']>now]
         self.calls.append({'id':secrets.token_hex(5),'slot':p['slot'],'team':p['team'],'name':p['name'],'x':p['x'],'y':p['y'],'until':now+CALL_DURATION})
         return True
+    def wall_target(self,p):
+        x,y=int(p['x']),int(p['y']);a=p['angle'];dx,dy=math.cos(a),math.sin(a)
+        if abs(dx)>=abs(dy):x+=1 if dx>=0 else -1
+        else:y+=1 if dy>=0 else -1
+        if 0<x<N-1 and 0<y<N-1 and self.world['grid'][y][x]==1 and math.hypot(x+.5-p['x'],y+.5-p['y'])<=1.48:return (x,y)
+        return None
+    def break_wall(self,pid):
+        p=self.players.get(pid);now=time.monotonic()
+        if not p or self.phase!='running' or p['team']!=self.active or not p['online'] or p['cpu'] or p['dead_until'] or not p['blocks'] or p['breaking']:return False
+        target=self.wall_target(p)
+        if target is None:return False
+        x,y=target;p['angle']=math.atan2(y+.5-p['y'],x+.5-p['x']);p['breaking']={'x':x,'y':y,'until':now+BREAK_DURATION};p['dx']=p['dy']=0
+        return True
     def step(self,dt):
         if self.phase!='running':return
         now=time.monotonic();ps=[p for p in self.players.values() if p['team']==self.active]
@@ -129,6 +143,12 @@ class Arena:
             if p['dead_until']:
                 if now<p['dead_until']:continue
                 p['x'],p['y']=self.world['starts'][p['slot']];p.update(dead_until=0,immune=now+3,dx=0,dy=0,last=0);self.event(p,'respawn')
+            if p['breaking']:
+                b=p['breaking'];x,y=b['x'],b['y']
+                if self.world['grid'][y][x]==0:p['breaking']=None
+                elif now>=b['until']:
+                    self.world['grid'][y][x]=0;p['blocks']-=1;p['breaking']=None;self.event(p,'broken')
+                else:continue
             dx,dy=p['dx'],p['dy']
             if p['cpu']:
                 dx,dy=self.next_step(p,(int(ex[0]),int(ex[1])));mag=math.hypot(dx,dy);step=min(1,mag/max(.001,1.8*dt*(1.45 if p['boost']>now else 1)));dx,dy=(dx/mag*step,dy/mag*step) if mag>.025 else (0,0)
@@ -146,6 +166,7 @@ class Arena:
                     elif k==4:self.event(p,'prank')
                     elif k==5:self.event(p,'hands')
                     elif k==6:p['overview']=now+5;self.event(p,'overview')
+                    elif k==7:p['blocks']+=1;self.event(p,'breaker')
             if math.hypot(p['x']-ex[0],p['y']-ex[1])<.43:self.finish(p);return
         living=[p for p in ps if not p['dead_until']]
         fields={p['slot']:distances(self.world['grid'],(int(p['x']),int(p['y']))) for p in living} if living and (self.mobs or now>=self.next_mob) else {}
@@ -185,14 +206,14 @@ class Arena:
                 if not p['dead_until'] and math.hypot(p['x']-m['x'],p['y']-m['y'])<.52 and now>p['immune']:
                     if p['shield']>now:p['shield']=0;p['immune']=now+3;m['chase']=0;m['speed']=chase_speed(0);self.event(p,'shield')
                     else:
-                        p.update(dead_until=now+3,dx=0,dy=0,boost=0,light=0,shield=0,overview=0);p['deaths']+=1;p.pop('way',None);m['chase']=0;m['speed']=chase_speed(0);self.event(p,'caught_'+m.get('kind',ENEMY_TYPES[self.assignment[self.active]]))
+                        p.update(dead_until=now+3,dx=0,dy=0,boost=0,light=0,shield=0,overview=0,breaking=None);p['deaths']+=1;p.pop('way',None);m['chase']=0;m['speed']=chase_speed(0);self.event(p,'caught_'+m.get('kind',ENEMY_TYPES[self.assignment[self.active]]))
     def snapshot(self,role,pid=None):
         now=time.monotonic();p=self.players.get(pid);spectator=role in ('admin','screen')
         out={'phase':self.phase,'active':self.active,'records':self.records,'winner':self.winner,'elapsed':round(now-self.start,2) if self.phase=='running' else (self.records.get(self.active,{}).get('seconds') or 0),'teams':[{'name':t,'color':COLORS[i],'count':self.counts(i),'map':self.assignment[i] if spectator else None,'members':[{'name':q['name'],'cpu':q['cpu'],'online':q['online'],'slot':q['slot']} for q in self.players.values() if q['team']==i] if role=='admin' else []} for i,t in enumerate(TEAMS)]}
         if spectator and self.world:
             out.update(world=self.world,mobs=self.mobs,players=[{k:q[k] for k in ('name','x','y','angle','cpu','deaths','dead_until')} for q in self.players.values() if q['team']==self.active])
         if p:
-            out['me']={'name':p['name'],'team':p['team'],'x':p['x'],'y':p['y'],'angle':p['angle'],'boost':max(0,p['boost']-now),'light':max(0,p['light']-now),'shield':max(0,p['shield']-now),'overview':max(0,p['overview']-now),'call_cd':max(0,p['call_ready']-now),'deaths':p['deaths'],'dead':max(0,p['dead_until']-now),'immune':max(0,p['immune']-now),'event':p['event']}
+            out['me']={'name':p['name'],'team':p['team'],'x':p['x'],'y':p['y'],'angle':p['angle'],'boost':max(0,p['boost']-now),'light':max(0,p['light']-now),'shield':max(0,p['shield']-now),'overview':max(0,p['overview']-now),'blocks':p['blocks'],'breaking':({'x':p['breaking']['x'],'y':p['breaking']['y'],'remaining':max(0,p['breaking']['until']-now)} if p['breaking'] else None),'call_cd':max(0,p['call_ready']-now),'deaths':p['deaths'],'dead':max(0,p['dead_until']-now),'immune':max(0,p['immune']-now),'event':p['event']}
             if self.phase=='running' and p['team']==self.active and not p['dead_until']:
                 out['calls']=[{'id':v['id'],'name':v['name'],'x':v['x'],'y':v['y'],'remaining':round(v['until']-now,2)} for v in self.calls if v['team']==p['team'] and v['slot']!=p['slot'] and v['until']>now]
             if self.world and p['team']==self.active:
@@ -496,7 +517,7 @@ connect();updateUI();requestAnimationFrame(frame);
 </script></body></html>"""
 
 async def index(req):return web.Response(text=HTML,content_type='text/html',headers={'Cache-Control':'no-store, max-age=0'})
-async def health(req):return web.json_response({'ok':True,'version':'2.10.1','maps':5,'capacity':70})
+async def health(req):return web.json_response({'ok':True,'version':'2.11.0','maps':5,'capacity':70})
 async def qr(req):
     url=os.getenv('PUBLIC_URL') or ('https://'+req.host if req.headers.get('X-Forwarded-Proto')=='https' else ('http://'+req.host))
     im=qrcode.make(url);b=io.BytesIO();im.save(b,format='PNG');return web.Response(body=b.getvalue(),content_type='image/png')
@@ -529,6 +550,8 @@ async def ws(req):
                     pid=a.new(name,t);a.players[pid]['online']=True;a.sockets[sock]=(role,pid);await sock.send_json({'type':'joined','token':pid})
                 elif role=='player' and kind=='leave' and pid in a.players:
                     p=a.players[pid];a.remove(p['team'],p['slot']);pid=None;a.sockets[sock]=(role,None);await sock.send_json({'type':'left'})
+                elif role=='player' and kind=='break' and pid in a.players:
+                    if not a.break_wall(pid):await sock.send_json({'type':'break_denied'})
                 elif role=='player' and kind=='call' and pid in a.players:
                     if a.call(pid):await sock.send_json({'type':'call_ack'})
                     else:await sock.send_json({'type':'call_denied'})
@@ -580,8 +603,8 @@ async def test():
     try:unit.new('Overflow',0);raise AssertionError('Team cap')
     except ValueError:pass
     for w in MAPS+PRACTICE_MAPS:
-        assert sum(it['kind']<3 or it['kind']==6 for it in w['items'])==18 and len(w['items'])==32
-        assert sum(it['kind']==6 for it in w['items'])==1
+        assert sum(it['kind']<3 or it['kind'] in (6,7) for it in w['items'])==18 and len(w['items'])==32
+        assert sum(it['kind']==6 for it in w['items'])==1 and sum(it['kind']==7 for it in w['items'])==2
         assert len({(it['x'],it['y']) for it in w['items']})==32
     unit.begin(0);p=unit.players[ids[0]];it=next(it for it in unit.world['items'] if it['kind']==0);p['x'],p['y']=it['x'],it['y'];p['last']=time.monotonic();unit.step(.05);assert p['light']>time.monotonic()+13
     rare=next(it for it in unit.world['items'] if it['kind']==6);p['x'],p['y']=rare['x'],rare['y'];unit.step(.05);assert p['overview']>time.monotonic()+4 and unit.snapshot('player',ids[0])['me']['overview']>4
@@ -592,6 +615,12 @@ async def test():
     assert len(unit.snapshot('player',ids[1])['calls'])==1 and not unit.snapshot('player',ids[0])['calls'] and 'calls' not in unit.snapshot('player',other)
     unit.calls[0]['until']=time.monotonic()-1;assert not unit.snapshot('player',ids[1])['calls'];unit.players[ids[0]]['call_ready']=0;unit.players[ids[0]]['dead_until']=time.monotonic()+1;assert not unit.call(ids[0]);unit.players[ids[0]]['dead_until']=0;assert unit.call(ids[0]);
     unit.finish();assert unit.records[0]['seconds'] is None and not unit.calls
+    br=Arena();bid=br.new('Miner',0);br.fill(0);br.begin(0);bp=br.players[bid];bp['online']=True
+    item=next(it for it in br.world['items'] if it['kind']==7);bp['x'],bp['y']=item['x'],item['y'];br.step(.05);assert bp['blocks']==1
+    g=br.world['grid'];target=next((x,y,dx,dy) for y in range(2,N-2) for x in range(2,N-2) if not g[y][x] for dx,dy in DIR if g[y+dy][x+dx]);x,y,dx,dy=target;bp.update(x=x+.5,y=y+.5,angle=math.atan2(dy,dx));before=sum(map(sum,g));assert br.break_wall(bid) and not br.break_wall(bid);br.step(.05);assert g[y+dy][x+dx]==1;bp['breaking']['until']=time.monotonic()-1;br.step(.05);assert sum(map(sum,g))==before-1 and not g[y+dy][x+dx] and bp['blocks']==0 and not br.break_wall(bid)
+    assert br.snapshot('player',bid)['world']['grid'][y+dy][x+dx]==0
+    bp.update(x=1.5,y=1.5,angle=math.pi,blocks=1);assert not br.break_wall(bid) and g[1][0]==1
+    print('PASS: wall-break item, one block only, shared collision grid, timed action and protected outer boundary')
     print('PASS: teammate-only directional calls, 20-second cooldown, 3-second expiry, dead player restriction and round reset')
     for i,kind in enumerate(ENEMY_TYPES):
         wave=Arena();wave.assignment[0]=i;wave.fill(0);wave.begin(0);wave.next_mob=0;wave.step(.05)
