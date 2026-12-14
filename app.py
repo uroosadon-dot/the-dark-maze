@@ -14,6 +14,7 @@ MAX_ENEMIES=10
 CALL_COOLDOWN=20
 CALL_DURATION=3
 BREAK_DURATION=1.2
+COUNTDOWN_SECONDS=5
 SPRINT_DURATION=4
 SPRINT_COOLDOWN=15
 SPRINT_SPEED=5.2
@@ -99,16 +100,16 @@ class Arena:
         if self.phase=='running' and t==self.active or t in self.records:raise ValueError('Team locked')
         pid=next((pid for pid,p in self.players.items() if p['team']==t and p['slot']==slot),None)
         if pid is not None:self.players.pop(pid)
-    def begin(self,t):
+    def begin(self,t,countdown=COUNTDOWN_SECONDS):
         if self.phase=='running' or t in self.records or self.counts(t)!=7:raise ValueError('Exactly 7 members required; recorded teams cannot replay.')
-        self.active=t;self.phase='running';self.start=time.monotonic();self.world=clone(MAPS[self.assignment[t]]);self.rng=random.Random(9817+self.assignment[t]);self.mobs=[];self.winner=None;self.next_mob=self.start+5;self.initial_wave=False;self.calls=[];self.broadcast={'mode':'auto','slot':None};self.lights_on=False
+        self.active=t;self.phase='running';self.start=time.monotonic()+countdown;self.world=clone(MAPS[self.assignment[t]]);self.rng=random.Random(9817+self.assignment[t]);self.mobs=[];self.winner=None;self.next_mob=self.start+5;self.initial_wave=False;self.calls=[];self.broadcast={'mode':'auto','slot':None};self.lights_on=False
         for p in self.players.values():
             if p['team']==t:
                 p.pop('way',None)
                 p.update(x=self.world['starts'][p['slot']][0],y=self.world['starts'][p['slot']][1],dx=0,dy=0,boost=0,light=0,shield=0,overview=0,blocks=0,breaking=None,sprint_until=0,sprint_ready=0,threat=False,call_ready=0,immune=self.start+3,dead_until=0,event=None,last=0,deaths=0)
     def finish(self,p=None):
         if self.phase!='running':return
-        elapsed=round(time.monotonic()-self.start,3)
+        elapsed=round(max(0,time.monotonic()-self.start),3)
         self.records[self.active]={'seconds':elapsed if p else None,'winner':p['name'] if p else 'DNF'}
         self.winner=p['name'] if p else 'DNF';self.phase='finished';self.calls=[];self.broadcast={'mode':'results','slot':None};self.lights_on=False
     def lobby(self):
@@ -140,7 +141,7 @@ class Arena:
     def call(self,pid):
         p=self.players.get(pid);now=time.monotonic()
         if not p or p['cpu'] or self.phase!='running' or p['team']!=self.active or p['dead_until'] or not p['online']:return False
-        if now<p['call_ready']:return False
+        if now<self.start or now<p['call_ready']:return False
         p['call_ready']=now+CALL_COOLDOWN
         self.calls=[v for v in self.calls if v['until']>now]
         self.calls.append({'id':secrets.token_hex(5),'slot':p['slot'],'team':p['team'],'name':p['name'],'x':p['x'],'y':p['y'],'until':now+CALL_DURATION})
@@ -153,19 +154,21 @@ class Arena:
         return None
     def break_wall(self,pid):
         p=self.players.get(pid);now=time.monotonic()
-        if not p or self.phase!='running' or p['team']!=self.active or not p['online'] or p['cpu'] or p['dead_until'] or not p['blocks'] or p['breaking']:return False
+        if not p or self.phase!='running' or now<self.start or p['team']!=self.active or not p['online'] or p['cpu'] or p['dead_until'] or not p['blocks'] or p['breaking']:return False
         target=self.wall_target(p)
         if target is None:return False
         x,y=target;p['angle']=math.atan2(y+.5-p['y'],x+.5-p['x']);p['breaking']={'x':x,'y':y,'until':now+BREAK_DURATION};p['dx']=p['dy']=0
         return True
     def sprint(self,pid):
         p=self.players.get(pid);now=time.monotonic()
-        if not p or self.phase!='running' or p['team']!=self.active or p['cpu'] or not p['online'] or p['dead_until'] or p['breaking'] or not p['threat'] or now<p['sprint_ready']:return False
+        if not p or self.phase!='running' or now<self.start or p['team']!=self.active or p['cpu'] or not p['online'] or p['dead_until'] or p['breaking'] or not p['threat'] or now<p['sprint_ready']:return False
         p['sprint_until']=now+SPRINT_DURATION;p['sprint_ready']=p['sprint_until']+SPRINT_COOLDOWN
         return True
     def step(self,dt):
         if self.phase!='running':return
-        now=time.monotonic();ps=[p for p in self.players.values() if p['team']==self.active]
+        now=time.monotonic()
+        if now<self.start:return
+        ps=[p for p in self.players.values() if p['team']==self.active]
         ex=self.world['exit']
         for p in ps:
             if p['dead_until']:
@@ -274,7 +277,7 @@ class Arena:
         return result
     def snapshot(self,role,pid=None):
         now=time.monotonic();p=self.players.get(pid);spectator=role in ('admin','screen')
-        out={'phase':self.phase,'active':self.active,'records':self.records,'leaderboard':self.leaderboard(),'winner':self.winner,'elapsed':round(now-self.start,2) if self.phase=='running' else (self.records.get(self.active,{}).get('seconds') or 0),'teams':[{'name':t,'color':COLORS[i],'count':self.counts(i),'online':sum(p['team']==i and p['online'] and not p['cpu'] for p in self.players.values()),'cpu_count':sum(p['team']==i and p['cpu'] for p in self.players.values()),'map':self.assignment[i] if spectator else None,'members':[{'name':q['name'],'cpu':q['cpu'],'online':q['online'],'slot':q['slot']} for q in self.players.values() if q['team']==i] if role=='admin' else []} for i,t in enumerate(TEAMS)]}
+        out={'phase':self.phase,'active':self.active,'records':self.records,'leaderboard':self.leaderboard(),'winner':self.winner,'countdown':max(0,round(self.start-now,3)) if self.phase=='running' else 0,'elapsed':round(max(0,now-self.start),2) if self.phase=='running' else (self.records.get(self.active,{}).get('seconds') or 0),'teams':[{'name':t,'color':COLORS[i],'count':self.counts(i),'online':sum(p['team']==i and p['online'] and not p['cpu'] for p in self.players.values()),'cpu_count':sum(p['team']==i and p['cpu'] for p in self.players.values()),'map':self.assignment[i] if spectator else None,'members':[{'name':q['name'],'cpu':q['cpu'],'online':q['online'],'slot':q['slot']} for q in self.players.values() if q['team']==i] if role=='admin' else []} for i,t in enumerate(TEAMS)]}
         if spectator:
             out['broadcast']=self.broadcast;out['lights_on']=self.lights_on
             if self.world:
@@ -316,7 +319,7 @@ HTML=r"""<!doctype html><html lang="ko"><head><meta charset="utf-8"><meta name="
 .broadcastRanking{width:min(1100px,94vw);border:1px solid #3b4d44;background:#0a1213e8;display:grid;gap:0}.rankHead,.rankLine{display:grid;grid-template-columns:80px 1fr 1fr 1.3fr;align-items:center;gap:12px;padding:10px 18px;border-bottom:1px solid #293833}.rankHead{color:#97a89d;font-size:11px;letter-spacing:.13em}.rankLine{font-size:clamp(14px,1.8vw,23px);font-variant-numeric:tabular-nums}.rankLine span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#b4c0b6}.rankNo{color:#dfd5ba}.rankLine.first{background:#b8a05a1c;border-left:4px solid #efcd76}.rankLine.first .rankNo{color:#f6d37b}.rankLine strong{color:#e6eadf}.lastResult{display:flex;justify-content:center;gap:20px;align-items:center;color:var(--team);font-size:22px}.lastResult span{color:#e5e4d4;font-size:16px}
 #liveRank.screenRank{top:58px;right:12px;bottom:14px;width:min(336px,26vw);overflow:auto}.liveBoard{background:#091210ef;border:1px solid #405349;padding:14px;display:grid;gap:10px}.liveBoard h2{font-size:28px}.liveTag{font-size:12px;color:#f18e79;letter-spacing:.15em;display:flex;align-items:center;gap:8px}.liveTag i{width:9px;height:9px;background:#f06b53;border-radius:50%;box-shadow:0 0 10px #f06b53}.liveMapName,.observerName{font-size:12px;color:#c4d1c4}.observerName{border:1px solid #526b5a;padding:8px;color:#f1db9f}.liveRoster{display:grid;gap:4px}.liveRoster>div{display:flex;align-items:center;gap:8px;padding:7px;border:1px solid #273c32;background:#14211c}.liveRoster>div.focused{border-color:#ebcf8f;background:#403b2322}.liveRoster>div>span{flex:1;min-width:0;display:grid;gap:2px}.liveRoster>div>span b{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.liveRoster>div>span small{font-size:9px;letter-spacing:.08em}.liveRoster>div>strong{font-size:11px;color:#d3c4b6}.slotDot{display:grid;place-items:center;width:23px;height:23px;border:1px solid var(--team);color:var(--team)}.liveBoard .broadcastRanking{width:100%}.liveBoard .rankHead,.liveBoard .rankLine{grid-template-columns:25px 1fr 1fr;gap:4px;padding:7px;font-size:11px}.liveBoard .rankHead span:last-child,.liveBoard .rankLine span:last-child{display:none}.director{display:grid;gap:8px;background:#14201b;border:1px solid #526b5b;padding:10px;margin-bottom:12px}.directorSlots{display:grid;grid-template-columns:1fr 1fr;gap:5px}.directorSlots button{font-size:11px;text-align:left;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:8px}
 @media(max-width:850px){#menu.broadcastMenu{justify-content:flex-start}.registrationLayout{grid-template-columns:1fr}.qrPanel{padding:12px;grid-template-columns:auto 1fr;justify-content:center}.qrPanel #qr{grid-row:span 4;width:90px}.registrationTotal strong{font-size:30px}.registrationTeams{grid-template-columns:repeat(2,minmax(0,1fr))}.registrationTeam{padding:8px}.rankHead,.rankLine{grid-template-columns:34px 1fr 1fr 1fr;padding:8px;gap:5px;font-size:12px}#liveRank.screenRank{top:auto;bottom:8px;left:8px;right:8px;width:auto;height:164px}.liveBoard{grid-template-columns:1fr 1fr;gap:5px;padding:8px}.liveBoard .liveRoster{grid-column:2;grid-row:1/span 5;max-height:145px;overflow:auto}.liveBoard .broadcastRanking,.liveBoard>small{display:none}.liveBoard h2{font-size:19px}}
-</style></head><body><canvas id="view"></canvas><header class="top"><strong>THE DARK MAZE <small id="mode"></small><small style="font-size:9px;opacity:.65"> · 2.15.1</small></strong><span class="clock" id="clock">00:00.00</span><div class="line"><button id="audio">SOUND ON</button><button id="fs">⛶</button><button id="back" class="hidden">LOBBY</button></div></header><div id="menu"></div><aside id="operator" class="hidden"></aside><div id="hud" class="hidden"></div><div id="liveRank" class="screenRank hidden"></div><div id="stick" class="hidden"><div id="knob"></div></div><button id="callBtn" class="hidden" type="button" aria-label="Call teammates"><span class="callIcon">◖))</span><b>I'M HERE!</b><small id="callTime">READY</small></button><button id="sprintBtn" type="button" class="hidden" aria-label="Sprint"><span class="bolt">ϟ</span><b>SPRINT</b><small id="sprintTime">READY</small></button><button id="breakBtn" type="button" class="hidden" aria-label="Break wall"><span class="tool">⛏</span><b>BREAK</b><small id="breakCount">1 BLOCK</small></button><div id="reward" class="hidden"></div><div id="victory" class="hidden" aria-live="polite"></div><div id="scare" class="hidden"></div><div id="notice"></div><script>
+</style></head><body><canvas id="view"></canvas><header class="top"><strong>THE DARK MAZE <small id="mode"></small><small style="font-size:9px;opacity:.65"> · 2.16.0</small></strong><span class="clock" id="clock">00:00.00</span><div class="line"><button id="audio">SOUND ON</button><button id="fs">⛶</button><button id="back" class="hidden">LOBBY</button></div></header><div id="menu"></div><aside id="operator" class="hidden"></aside><div id="hud" class="hidden"></div><div id="liveRank" class="screenRank hidden"></div><div id="stick" class="hidden"><div id="knob"></div></div><button id="callBtn" class="hidden" type="button" aria-label="Call teammates"><span class="callIcon">◖))</span><b>I'M HERE!</b><small id="callTime">READY</small></button><button id="sprintBtn" type="button" class="hidden" aria-label="Sprint"><span class="bolt">ϟ</span><b>SPRINT</b><small id="sprintTime">READY</small></button><button id="breakBtn" type="button" class="hidden" aria-label="Break wall"><span class="tool">⛏</span><b>BREAK</b><small id="breakCount">1 BLOCK</small></button><div id="reward" class="hidden"></div><div id="victory" class="hidden" aria-live="polite"></div><div id="scare" class="hidden"></div><div id="notice"></div><script>
 'use strict';
 const $=s=>document.querySelector(s), C=$('#view'),ctx=C.getContext('2d'),menu=$('#menu'),op=$('#operator'),hud=$('#hud'),stick=$('#stick'),knob=$('#knob'),notice=$('#notice'), role=new URLSearchParams(location.search).get('role')||'player', names=['RED','BLUE','GREEN','YELLOW','PURPLE','ORANGE','PINK','CYAN','WHITE','BLACK'],colors=['#e85b59','#629cfc','#60c895','#edc15d','#b58af5','#f18d4e','#e68cb1','#66d9de','#dddfe7','#8d96a8'];
 let S={phase:'lobby',teams:names.map((name,i)=>({name,color:colors[i],count:0,members:[]})),records:{}},socket,token=localStorage.getItem('darkMazeToken')||'',pin=sessionStorage.getItem('mazePin')||'',authed=false,connected=false,selected=0,practice=null,uiKey='',lastEvent='',audioCtx=null,muted=false,dx=0,dy=0,keys={},lastFoot=0,W=1,H=1, last=performance.now(), cam=null, lastWorld=null, ambient=null,callPending=0,callSentUntil=0,practiceMap=0;
@@ -699,7 +702,7 @@ connect();updateUI();requestAnimationFrame(frame);
 </script></body></html>"""
 
 async def index(req):return web.Response(text=HTML,content_type='text/html',headers={'Cache-Control':'no-store, max-age=0'})
-async def health(req):return web.json_response({'ok':True,'version':'2.15.1','maps':5,'capacity':70})
+async def health(req):return web.json_response({'ok':True,'version':'2.16.0','maps':5,'capacity':70})
 async def qr(req):
     url=os.getenv('PUBLIC_URL') or ('https://'+req.host if req.headers.get('X-Forwarded-Proto')=='https' else ('http://'+req.host))
     im=qrcode.make(url);b=io.BytesIO();im.save(b,format='PNG');return web.Response(body=b.getvalue(),content_type='image/png')
@@ -741,7 +744,7 @@ async def ws(req):
                     else:await sock.send_json({'type':'call_denied'})
                 elif role=='player' and kind=='move' and pid in a.players:
                     p=a.players[pid];x=float(m.get('x',0));y=float(m.get('y',0))
-                    if math.isfinite(x) and math.isfinite(y):p.update(dx=max(-1,min(1,x)),dy=max(-1,min(1,y)),last=time.monotonic())
+                    if a.phase=='running' and p['team']==a.active and time.monotonic()>=a.start and math.isfinite(x) and math.isfinite(y):p.update(dx=max(-1,min(1,x)),dy=max(-1,min(1,y)),last=time.monotonic())
                 elif role=='admin':
                     t=int(m.get('team',-1)) if m.get('team') is not None else -1
                     if kind in ('cpu','fill','remove','start') and not 0<=t<10:raise ValueError('Invalid team')
@@ -795,7 +798,7 @@ async def test():
     good=sum(k in GOOD_ITEM_TYPES for k in rolls)
     assert abs(good/len(rolls)-.51)<.01 and sum(k in TRAP_ITEM_TYPES for k in rolls)==len(rolls)-good
     print('PASS: independent 51% good / 49% trap probability over 100,000 pickup rolls')
-    unit.begin(0);p=unit.players[ids[0]];p['x'],p['y']=unit.world['starts'][0];unit.world['items'].append({'x':p['x'],'y':p['y'],'kind':0});p['last']=time.monotonic();unit.step(.05);assert p['light']>time.monotonic()+13
+    unit.begin(0,countdown=0);p=unit.players[ids[0]];p['x'],p['y']=unit.world['starts'][0];unit.world['items'].append({'x':p['x'],'y':p['y'],'kind':0});p['last']=time.monotonic();unit.step(.05);assert p['light']>time.monotonic()+13
     unit.world['items'].append({'x':p['x'],'y':p['y'],'kind':6});unit.step(.05);assert p['overview']>time.monotonic()+4 and unit.snapshot('player',ids[0])['me']['overview']>4
     p['immune']=0;p['shield']=time.monotonic()+5;unit.mobs=[{'x':p['x'],'y':p['y'],'angle':0}];unit.step(.05);assert not p['shield'] and p['deaths']==0
     p['immune']=0;unit.mobs=[{'x':p['x'],'y':p['y'],'angle':0}];unit.step(.05);assert p['deaths']==1 and p['dead_until']>time.monotonic() and p['overview']==0;old=(p['x'],p['y']);p['dx']=1;unit.step(.05);assert (p['x'],p['y'])==old
@@ -804,13 +807,13 @@ async def test():
     assert len(unit.snapshot('player',ids[1])['calls'])==1 and not unit.snapshot('player',ids[0])['calls'] and 'calls' not in unit.snapshot('player',other)
     unit.calls[0]['until']=time.monotonic()-1;assert not unit.snapshot('player',ids[1])['calls'];unit.players[ids[0]]['call_ready']=0;unit.players[ids[0]]['dead_until']=time.monotonic()+1;assert not unit.call(ids[0]);unit.players[ids[0]]['dead_until']=0;assert unit.call(ids[0]);
     unit.finish();assert unit.records[0]['seconds'] is None and not unit.calls
-    br=Arena();bid=br.new('Miner',0);br.fill(0);br.begin(0);bp=br.players[bid];bp['online']=True
+    br=Arena();bid=br.new('Miner',0);br.fill(0);br.begin(0,countdown=0);bp=br.players[bid];bp['online']=True
     bp['x'],bp['y']=br.world['starts'][0];br.world['items'].append({'x':bp['x'],'y':bp['y'],'kind':7});br.step(.05);assert bp['blocks']==1
     g=br.world['grid'];target=next((x,y,dx,dy) for y in range(2,N-2) for x in range(2,N-2) if not g[y][x] for dx,dy in DIR if g[y+dy][x+dx]);x,y,dx,dy=target;bp.update(x=x+.5,y=y+.5,angle=math.atan2(dy,dx));before=sum(map(sum,g));assert br.break_wall(bid) and not br.break_wall(bid);br.step(.05);assert g[y+dy][x+dx]==1;bp['breaking']['until']=time.monotonic()-1;br.step(.05);assert sum(map(sum,g))==before-1 and not g[y+dy][x+dx] and bp['blocks']==0 and not br.break_wall(bid)
     assert br.snapshot('player',bid)['world']['grid'][y+dy][x+dx]==0
     bp.update(x=1.5,y=1.5,angle=math.pi,blocks=1);assert not br.break_wall(bid) and g[1][0]==1
     print('PASS: wall-break item, one block only, shared collision grid, timed action and protected outer boundary')
-    chase=Arena();cid=chase.new('Runner',0);chase.fill(0);chase.begin(0);cp=chase.players[cid];cp['online']=True
+    chase=Arena();cid=chase.new('Runner',0);chase.fill(0);chase.begin(0,countdown=0);cp=chase.players[cid];cp['online']=True
     assert not chase.sprint(cid);cp['threat']=True;assert chase.sprint(cid) and cp['sprint_until']>time.monotonic()+3 and not chase.sprint(cid)
     assert chase.snapshot('player',cid)['me']['sprint_cd']>18
     g=[[0]*N for _ in range(N)];m={'x':3.5,'y':3.5};q={'x':5.5,'y':3.5};assert line_of_sight(g,m,q);g[3][4]=1;assert not line_of_sight(g,m,q)
@@ -823,12 +826,16 @@ async def test():
     print('PASS: sprint threat gate, duration, cooldown, wall sight occlusion and ten-second pursuit release')
     print('PASS: teammate-only directional calls, 20-second cooldown, 3-second expiry, dead player restriction and round reset')
     for i,kind in enumerate(ENEMY_TYPES):
-        wave=Arena();wave.assignment[0]=i;wave.fill(0);wave.begin(0);wave.next_mob=0;wave.step(.05)
+        wave=Arena();wave.assignment[0]=i;wave.fill(0);wave.begin(0,countdown=0);wave.next_mob=0;wave.step(.05)
         assert len(wave.mobs)==INITIAL_ENEMIES and all(m['kind']==kind for m in wave.mobs)
         assert all(wave.valid(m['x'],m['y']) for m in wave.mobs)
         for _ in range(5):wave.next_mob=0;wave.step(.05)
         assert len(wave.mobs)==MAX_ENEMIES
     print('PASS: five enemy types, seven-enemy initial wave, ten-enemy cap, valid spawn cells')
+    prep=Arena();prep.fill(3);prep.begin(3);assert prep.counts(3)==7 and len(prep.players)==7 and prep.snapshot('screen')['countdown']>4.8 and prep.snapshot('screen')['elapsed']==0
+    initial=[(p['x'],p['y']) for p in prep.players.values()];prep.next_mob=0;prep.step(.1);assert not prep.mobs and initial==[(p['x'],p['y']) for p in prep.players.values()]
+    prep.start=time.monotonic()-.02;prep.step(.05);assert prep.snapshot('screen')['countdown']==0 and len(prep.mobs)==INITIAL_ENEMIES
+    print('PASS: one filled team can start alone; five-second countdown freezes movement and monsters, clear timer starts at GO')
     testops=Arena();testops.fill(2);assert testops.counts(2)==7;testops.remove(2,3);assert testops.counts(2)==6;testops.fill(2);assert testops.counts(2)==7
     assert chase_speed(0)==1.55 and chase_speed(8)>chase_speed(2) and chase_speed(30)==4.15
     print('PASS: 51/49 probabilistic loot, rare wall-break pickup, accelerating pursuit, team capacity, light item, shield, monster catch, respawn, DNF')
@@ -851,7 +858,10 @@ async def test():
                     m=await s.receive_json()
                     if m['type']=='joined':break
         arena=a['arena'];assert len(arena.players)==70;assert sorted(arena.assignment)==[0,0,1,1,2,2,3,3,4,4]
-        await admin.send_json({'type':'start','team':0});await asyncio.sleep(.15);assert arena.phase=='running'
+        await admin.send_json({'type':'start','team':0});await asyncio.sleep(.15);assert arena.phase=='running' and arena.snapshot('screen')['countdown']>4
+        assert arena.snapshot('player',next(iter(arena.players)))['elapsed']==0
+        await clients[0].send_json({'type':'move','x':1,'y':0});await asyncio.sleep(.12);assert next(iter(arena.players.values()))['dx']==0
+        arena.start=time.monotonic()-.01
         pid,p=next(iter(arena.players.items()));private=arena.snapshot('player',pid);assert 'players' not in private and 'starts' not in private['world'];assert all('kind' not in it for it in private['world']['items']);assert len(arena.snapshot('screen')['players'])==7
         await admin.send_json({'type':'lights','on':True});await asyncio.sleep(.12);assert arena.lights_on and arena.snapshot('player',pid)['me']['lights_on'] and not arena.snapshot('player',list(arena.players)[7])['me']['lights_on']
         await clients[0].send_json({'type':'lights','on':False});await asyncio.sleep(.12);assert arena.lights_on
