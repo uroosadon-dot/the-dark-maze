@@ -1,2 +1,2 @@
 aiohttp>=3.10,<4
-qrcode>=8,<9
+qrcode[pil]>=8,<9
