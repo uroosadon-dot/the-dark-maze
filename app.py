@@ -51,7 +51,11 @@ def roll_item_kind(rng):
     return rng.choices(TRAP_ITEM_TYPES,weights=TRAP_ITEM_WEIGHTS,k=1)[0]
 def make_map(i):
     g=maze(20261214+i*879); cells=[(x,y) for y in range(N) for x in range(N) if not g[y][x]]
-    e=max(cells,key=lambda p:abs(p[0]-15)+abs(p[1]-15))
+    # Distinct exit coordinates for every competition and training layout.
+    # Odd interior coordinates are connected floor cells in the maze generator.
+    exit_anchors=[(1,1),(29,1),(29,29),(1,29),(15,29),(29,15),(15,1),(1,15),(9,29),(29,9)]
+    anchor=exit_anchors[i%len(exit_anchors)]
+    e=min(cells,key=lambda p:abs(p[0]-anchor[0])+abs(p[1]-anchor[1]))
     d=distances(g,e); r=random.Random(974+i); pool=[p for p in cells if d[p]>=24]; r.shuffle(pool)
     starts=[]
     for p in pool:
@@ -326,7 +330,7 @@ HTML=r"""<!doctype html><html lang="ko"><head><meta charset="utf-8"><meta name="
 #countdown.morgue{--cd-bg:#263645;--cd-accent:#e0efff;--cd-glow:#94b9ed}#countdown.morgue .cdDigits{border:6px ridge #b8c9e1;box-shadow:0 0 36px #99bbec66,inset 0 0 48px #e1efff18;background:repeating-linear-gradient(0deg,#a5c1de0e 0 1px,#0000 1px 14px)}#countdown.morgue .cdNumber{color:#e7f1ff;text-shadow:3px 5px #54667a,0 0 25px #98b9e8}
 #countdown.lab{--cd-bg:#2f4127;--cd-accent:#d2ff8d;--cd-glow:#a3d660}#countdown.lab .cdDigits{clip-path:polygon(14% 0,86% 0,100% 14%,100% 86%,86% 100%,14% 100%,0 86%,0 14%);border:4px solid #b4da75;background:repeating-linear-gradient(0deg,#d5ff9b12 0 2px,#071008 2px 5px)}#countdown.lab .cdNumber{color:#c6ff7d;text-shadow:4px 5px #324e21,0 0 25px #a1e850}
 @keyframes cdBeat{0%{transform:scale(1.2);opacity:.35}25%{transform:scale(1);opacity:1}100%{transform:scale(.97);opacity:1}}@keyframes cdGo{0%,60%{opacity:1}100%{opacity:0}}#countdown.go .cdNumber{font-size:clamp(60px,15vw,140px);letter-spacing:.02em}
-</style></head><body><canvas id="view"></canvas><header class="top"><strong>THE DARK MAZE <small id="mode"></small><small style="font-size:9px;opacity:.65"> · 2.16.0</small></strong><span class="clock" id="clock">00:00.00</span><div class="line"><button id="audio">SOUND ON</button><button id="fs">⛶</button><button id="back" class="hidden">LOBBY</button></div></header><div id="menu"></div><aside id="operator" class="hidden"></aside><div id="hud" class="hidden"></div><div id="liveRank" class="screenRank hidden"></div><div id="stick" class="hidden"><div id="knob"></div></div><button id="callBtn" class="hidden" type="button" aria-label="Call teammates"><span class="callIcon">◖))</span><b>I'M HERE!</b><small id="callTime">READY</small></button><button id="sprintBtn" type="button" class="hidden" aria-label="Sprint"><span class="bolt">ϟ</span><b>SPRINT</b><small id="sprintTime">READY</small></button><button id="breakBtn" type="button" class="hidden" aria-label="Break wall"><span class="tool">⛏</span><b>BREAK</b><small id="breakCount">1 BLOCK</small></button><div id="reward" class="hidden"></div><div id="victory" class="hidden" aria-live="polite"></div><div id="countdown" class="hidden" aria-live="polite"></div><div id="scare" class="hidden"></div><div id="notice"></div><script>
+</style></head><body><canvas id="view"></canvas><header class="top"><strong>THE DARK MAZE <small id="mode"></small><small style="font-size:9px;opacity:.65"> · 2.16.1</small></strong><span class="clock" id="clock">00:00.00</span><div class="line"><button id="audio">SOUND ON</button><button id="fs">⛶</button><button id="back" class="hidden">LOBBY</button></div></header><div id="menu"></div><aside id="operator" class="hidden"></aside><div id="hud" class="hidden"></div><div id="liveRank" class="screenRank hidden"></div><div id="stick" class="hidden"><div id="knob"></div></div><button id="callBtn" class="hidden" type="button" aria-label="Call teammates"><span class="callIcon">◖))</span><b>I'M HERE!</b><small id="callTime">READY</small></button><button id="sprintBtn" type="button" class="hidden" aria-label="Sprint"><span class="bolt">ϟ</span><b>SPRINT</b><small id="sprintTime">READY</small></button><button id="breakBtn" type="button" class="hidden" aria-label="Break wall"><span class="tool">⛏</span><b>BREAK</b><small id="breakCount">1 BLOCK</small></button><div id="reward" class="hidden"></div><div id="victory" class="hidden" aria-live="polite"></div><div id="countdown" class="hidden" aria-live="polite"></div><div id="scare" class="hidden"></div><div id="notice"></div><script>
 'use strict';
 const $=s=>document.querySelector(s), C=$('#view'),ctx=C.getContext('2d'),menu=$('#menu'),op=$('#operator'),hud=$('#hud'),stick=$('#stick'),knob=$('#knob'),notice=$('#notice'), role=new URLSearchParams(location.search).get('role')||'player', names=['RED','BLUE','GREEN','YELLOW','PURPLE','ORANGE','PINK','CYAN','WHITE','BLACK'],colors=['#e85b59','#629cfc','#60c895','#edc15d','#b58af5','#f18d4e','#e68cb1','#66d9de','#dddfe7','#8d96a8'];
 let S={phase:'lobby',teams:names.map((name,i)=>({name,color:colors[i],count:0,members:[]})),records:{}},socket,token=localStorage.getItem('darkMazeToken')||'',pin=sessionStorage.getItem('mazePin')||'',authed=false,connected=false,selected=0,practice=null,uiKey='',lastEvent='',audioCtx=null,muted=false,dx=0,dy=0,keys={},lastFoot=0,W=1,H=1, last=performance.now(), cam=null, lastWorld=null, ambient=null,callPending=0,callSentUntil=0,practiceMap=0;
@@ -726,7 +730,7 @@ connect();updateUI();requestAnimationFrame(frame);
 </script></body></html>"""
 
 async def index(req):return web.Response(text=HTML,content_type='text/html',headers={'Cache-Control':'no-store, max-age=0'})
-async def health(req):return web.json_response({'ok':True,'version':'2.16.0','maps':5,'capacity':70})
+async def health(req):return web.json_response({'ok':True,'version':'2.16.1','maps':5,'capacity':70})
 async def qr(req):
     url=os.getenv('PUBLIC_URL') or ('https://'+req.host if req.headers.get('X-Forwarded-Proto')=='https' else ('http://'+req.host))
     im=qrcode.make(url);b=io.BytesIO();im.save(b,format='PNG');return web.Response(body=b.getvalue(),content_type='image/png')
@@ -808,8 +812,11 @@ def app():
 async def test():
     from aiohttp.test_utils import TestServer,TestClient
     os.environ['MAZE_PIN']='test-pin'
-    for w in MAPS:
+    assert len({tuple(w['exit']) for w in MAPS+PRACTICE_MAPS})==10
+    for w in MAPS+PRACTICE_MAPS:
         g=w['grid'];d=distances(g,tuple(map(int,w['exit'])))
+        assert all(d[tuple(map(int,p))]>=24 for p in w['starts'])
+        assert all(abs(p[0]-q[0])+abs(p[1]-q[1])>=7 for j,p in enumerate(w['starts']) for q in w['starts'][j+1:])
         assert all(tuple(map(int,p)) in d for p in w['starts'])
         assert len({tuple(p) for p in w['starts']})==7
     unit=Arena(); ids=[unit.new('Test '+str(i),0) for i in range(7)]
