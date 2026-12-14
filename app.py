@@ -34,6 +34,15 @@ def distances(g,src):
             if 0<=p[0]<N and 0<=p[1]<N and not g[p[1]][p[0]] and p not in d:
                 d[p]=d[x,y]+1;q.append(p)
     return d
+ITEM_GOOD_CHANCE=0.51
+GOOD_ITEM_TYPES=(0,1,2,6,7)
+GOOD_ITEM_WEIGHTS=(6,4,5,1,2)
+TRAP_ITEM_TYPES=(3,4,5)
+TRAP_ITEM_WEIGHTS=(5,4,5)
+def roll_item_kind(rng):
+    if rng.random()<ITEM_GOOD_CHANCE:
+        return rng.choices(GOOD_ITEM_TYPES,weights=GOOD_ITEM_WEIGHTS,k=1)[0]
+    return rng.choices(TRAP_ITEM_TYPES,weights=TRAP_ITEM_WEIGHTS,k=1)[0]
 def make_map(i):
     g=maze(20261214+i*879); cells=[(x,y) for y in range(N) for x in range(N) if not g[y][x]]
     e=max(cells,key=lambda p:abs(p[0]-15)+abs(p[1]-15))
@@ -44,12 +53,12 @@ def make_map(i):
         if len(starts)==7:break
     assert len(starts)==7
     items=[p for p in cells if p not in starts and p!=e]; r.shuffle(items)
-    # Fixed per-map randomization: both teams get the same balanced item layout.
+    # Independently roll each pickup 51/49. Teams paired on this maze share
+    # the same generated layout, preserving fair and identical conditions.
+    loot_rng=random.Random()
     placed=[]
-    bag=[0]*6+[1]*4+[2]*5+[3]*5+[4]*4+[5]*5+[6]+[7]*2
-    r.shuffle(bag)
-    for k,p in zip(bag,items):
-        placed.append({'x':p[0]+.5,'y':p[1]+.5,'kind':k})
+    for p in items:
+        placed.append({'x':p[0]+.5,'y':p[1]+.5,'kind':roll_item_kind(loot_rng)})
     return {'grid':g,'exit':[e[0]+.5,e[1]+.5],'starts':[[x+.5,y+.5] for x,y in starts],'items':placed,'theme':THEMES[i%5]}
 MAPS=[make_map(i) for i in range(5)]
 PRACTICE_MAPS=[make_map(i+5) for i in range(5)]
@@ -532,7 +541,7 @@ connect();updateUI();requestAnimationFrame(frame);
 </script></body></html>"""
 
 async def index(req):return web.Response(text=HTML,content_type='text/html',headers={'Cache-Control':'no-store, max-age=0'})
-async def health(req):return web.json_response({'ok':True,'version':'2.11.0','maps':5,'capacity':70})
+async def health(req):return web.json_response({'ok':True,'version':'2.12.0','maps':5,'capacity':70})
 async def qr(req):
     url=os.getenv('PUBLIC_URL') or ('https://'+req.host if req.headers.get('X-Forwarded-Proto')=='https' else ('http://'+req.host))
     im=qrcode.make(url);b=io.BytesIO();im.save(b,format='PNG');return web.Response(body=b.getvalue(),content_type='image/png')
@@ -618,11 +627,14 @@ async def test():
     try:unit.new('Overflow',0);raise AssertionError('Team cap')
     except ValueError:pass
     for w in MAPS+PRACTICE_MAPS:
-        assert sum(it['kind']<3 or it['kind'] in (6,7) for it in w['items'])==18 and len(w['items'])==32
-        assert sum(it['kind']==6 for it in w['items'])==1 and sum(it['kind']==7 for it in w['items'])==2
+        assert len(w['items'])==32 and all(it['kind'] in GOOD_ITEM_TYPES+TRAP_ITEM_TYPES for it in w['items'])
         assert len({(it['x'],it['y']) for it in w['items']})==32
-    unit.begin(0);p=unit.players[ids[0]];it=next(it for it in unit.world['items'] if it['kind']==0);p['x'],p['y']=it['x'],it['y'];p['last']=time.monotonic();unit.step(.05);assert p['light']>time.monotonic()+13
-    rare=next(it for it in unit.world['items'] if it['kind']==6);p['x'],p['y']=rare['x'],rare['y'];unit.step(.05);assert p['overview']>time.monotonic()+4 and unit.snapshot('player',ids[0])['me']['overview']>4
+    sample_rng=random.Random(20261214);rolls=[roll_item_kind(sample_rng) for _ in range(100000)]
+    good=sum(k in GOOD_ITEM_TYPES for k in rolls)
+    assert abs(good/len(rolls)-.51)<.01 and sum(k in TRAP_ITEM_TYPES for k in rolls)==len(rolls)-good
+    print('PASS: independent 51% good / 49% trap probability over 100,000 pickup rolls')
+    unit.begin(0);p=unit.players[ids[0]];p['x'],p['y']=unit.world['starts'][0];unit.world['items'].append({'x':p['x'],'y':p['y'],'kind':0});p['last']=time.monotonic();unit.step(.05);assert p['light']>time.monotonic()+13
+    unit.world['items'].append({'x':p['x'],'y':p['y'],'kind':6});unit.step(.05);assert p['overview']>time.monotonic()+4 and unit.snapshot('player',ids[0])['me']['overview']>4
     p['immune']=0;p['shield']=time.monotonic()+5;unit.mobs=[{'x':p['x'],'y':p['y'],'angle':0}];unit.step(.05);assert not p['shield'] and p['deaths']==0
     p['immune']=0;unit.mobs=[{'x':p['x'],'y':p['y'],'angle':0}];unit.step(.05);assert p['deaths']==1 and p['dead_until']>time.monotonic() and p['overview']==0;old=(p['x'],p['y']);p['dx']=1;unit.step(.05);assert (p['x'],p['y'])==old
     p['dead_until']=time.monotonic()-.01;unit.step(.05);assert not p['dead_until'] and [p['x'],p['y']]==unit.world['starts'][0]
@@ -631,7 +643,7 @@ async def test():
     unit.calls[0]['until']=time.monotonic()-1;assert not unit.snapshot('player',ids[1])['calls'];unit.players[ids[0]]['call_ready']=0;unit.players[ids[0]]['dead_until']=time.monotonic()+1;assert not unit.call(ids[0]);unit.players[ids[0]]['dead_until']=0;assert unit.call(ids[0]);
     unit.finish();assert unit.records[0]['seconds'] is None and not unit.calls
     br=Arena();bid=br.new('Miner',0);br.fill(0);br.begin(0);bp=br.players[bid];bp['online']=True
-    item=next(it for it in br.world['items'] if it['kind']==7);bp['x'],bp['y']=item['x'],item['y'];br.step(.05);assert bp['blocks']==1
+    bp['x'],bp['y']=br.world['starts'][0];br.world['items'].append({'x':bp['x'],'y':bp['y'],'kind':7});br.step(.05);assert bp['blocks']==1
     g=br.world['grid'];target=next((x,y,dx,dy) for y in range(2,N-2) for x in range(2,N-2) if not g[y][x] for dx,dy in DIR if g[y+dy][x+dx]);x,y,dx,dy=target;bp.update(x=x+.5,y=y+.5,angle=math.atan2(dy,dx));before=sum(map(sum,g));assert br.break_wall(bid) and not br.break_wall(bid);br.step(.05);assert g[y+dy][x+dx]==1;bp['breaking']['until']=time.monotonic()-1;br.step(.05);assert sum(map(sum,g))==before-1 and not g[y+dy][x+dx] and bp['blocks']==0 and not br.break_wall(bid)
     assert br.snapshot('player',bid)['world']['grid'][y+dy][x+dx]==0
     bp.update(x=1.5,y=1.5,angle=math.pi,blocks=1);assert not br.break_wall(bid) and g[1][0]==1
@@ -646,7 +658,7 @@ async def test():
     print('PASS: five enemy types, seven-enemy initial wave, ten-enemy cap, valid spawn cells')
     testops=Arena();testops.fill(2);assert testops.counts(2)==7;testops.remove(2,3);assert testops.counts(2)==6;testops.fill(2);assert testops.counts(2)==7
     assert chase_speed(0)==1.55 and chase_speed(8)>chase_speed(2) and chase_speed(30)==4.15
-    print('PASS: balanced pickups (18 helpful / 14 scare), accelerating pursuit, team capacity, light item, shield, monster catch, respawn, DNF')
+    print('PASS: 51/49 probabilistic loot, rare wall-break pickup, accelerating pursuit, team capacity, light item, shield, monster catch, respawn, DNF')
     a=app()
     async with TestClient(TestServer(a)) as c:
         assert (await (await c.get('/health')).json())['capacity']==70
