@@ -4,8 +4,8 @@ services:
     runtime: python
     plan: free
     region: singapore
-    buildCommand: pip install -r requirements.txt
-    startCommand: python server.py
+    buildCommand: pip install -r requirements.txt && python app.py --test
+    startCommand: python app.py
     envVars:
       - key: MAZE_PIN
         sync: false
