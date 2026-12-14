@@ -260,7 +260,7 @@ function human(p,t,scale,monster=false){
  function beam(x,y,z,ey,ez,w,th,mat){let dy=ey-y,dz=ez-z,l=Math.hypot(dy,dz)||1,ny=-dz/l*th/2,nz=dy/l*th/2,ax=x-w/2,bx=x+w/2;
   let v=[[ax,y+ny,z+nz],[bx,y+ny,z+nz],[bx,ey+ny,ez+nz],[ax,ey+ny,ez+nz],[ax,y-ny,z-nz],[bx,y-ny,z-nz],[bx,ey-ny,ez-nz],[ax,ey-ny,ez-nz]];
   // Preserve outward winding even when limbs point downward or backward.
-  mesh(v,mat)}
+  mesh(v.slice(4).concat(v.slice(0,4)),mat)}
  if(monster){
   let phase=now*.007*(.65+(p.speed||1.55)*.42),step=Math.sin(phase),bob=Math.sin(phase*2)*.65;
   box(0,4,3+bob,12,21,8,'torn','torn');box(0,14,2,11,8,7,'zlegs');
