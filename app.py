@@ -11,6 +11,8 @@ ENEMY_TYPES=['doctor','worker','suit','spirit','mutant']
 ENEMY_LABELS={'doctor':'DOCTOR','worker':'WORKER','suit':'HOTEL GHOST','spirit':'MORGUE SPIRIT','mutant':'MUTANT'}
 INITIAL_ENEMIES=7
 MAX_ENEMIES=10
+CALL_COOLDOWN=20
+CALL_DURATION=3
 DIR=[(1,0),(-1,0),(0,1),(0,-1)]
 def maze(seed):
     r=random.Random(seed); g=[[1]*N for _ in range(N)]; g[1][1]=0; stack=[(1,1)]
@@ -56,14 +58,14 @@ def assign():
     a=list(range(5))*2;random.shuffle(a);return a
 class Arena:
     def __init__(self):
-        self.players={};self.sockets={};self.assignment=assign();self.records={};self.active=None;self.phase='lobby';self.start=0;self.world=None;self.mobs=[];self.tick=0;self.winner=None;self.next_mob=0
+        self.players={};self.sockets={};self.assignment=assign();self.records={};self.active=None;self.phase='lobby';self.start=0;self.world=None;self.mobs=[];self.tick=0;self.winner=None;self.next_mob=0;self.calls=[]
     def counts(self,t):return sum(p['team']==t for p in self.players.values())
     def new(self,name,t,cpu=False):
         if t in self.records or self.counts(t)>=7 or self.phase=='running' and t==self.active:raise ValueError('Team unavailable / 팀 정원 초과 또는 경기 중')
         pid=secrets.token_urlsafe(16)
         used={p['slot'] for p in self.players.values() if p['team']==t}
         slot=next(i for i in range(7) if i not in used)
-        self.players[pid]={'name':name[:24],'team':t,'slot':slot,'cpu':cpu,'online':cpu,'x':0,'y':0,'dx':0,'dy':0,'angle':0,'boost':0,'light':0,'shield':0,'overview':0,'immune':0,'dead_until':0,'event':None,'last':0,'deaths':0}
+        self.players[pid]={'name':name[:24],'team':t,'slot':slot,'cpu':cpu,'online':cpu,'x':0,'y':0,'dx':0,'dy':0,'angle':0,'boost':0,'light':0,'shield':0,'overview':0,'call_ready':0,'immune':0,'dead_until':0,'event':None,'last':0,'deaths':0}
         return pid
     def fill(self,t):
         if self.phase=='running' or t in self.records:raise ValueError('Team unavailable')
@@ -74,19 +76,19 @@ class Arena:
         if pid is not None:self.players.pop(pid)
     def begin(self,t):
         if self.phase=='running' or t in self.records or self.counts(t)!=7:raise ValueError('Exactly 7 members required; recorded teams cannot replay.')
-        self.active=t;self.phase='running';self.start=time.monotonic();self.world=clone(MAPS[self.assignment[t]]);self.rng=random.Random(9817+self.assignment[t]);self.mobs=[];self.winner=None;self.next_mob=self.start+5;self.initial_wave=False
+        self.active=t;self.phase='running';self.start=time.monotonic();self.world=clone(MAPS[self.assignment[t]]);self.rng=random.Random(9817+self.assignment[t]);self.mobs=[];self.winner=None;self.next_mob=self.start+5;self.initial_wave=False;self.calls=[]
         for p in self.players.values():
             if p['team']==t:
                 p.pop('way',None)
-                p.update(x=self.world['starts'][p['slot']][0],y=self.world['starts'][p['slot']][1],dx=0,dy=0,boost=0,light=0,shield=0,overview=0,immune=self.start+3,dead_until=0,event=None,last=0,deaths=0)
+                p.update(x=self.world['starts'][p['slot']][0],y=self.world['starts'][p['slot']][1],dx=0,dy=0,boost=0,light=0,shield=0,overview=0,call_ready=0,immune=self.start+3,dead_until=0,event=None,last=0,deaths=0)
     def finish(self,p=None):
         if self.phase!='running':return
         elapsed=round(time.monotonic()-self.start,3)
         self.records[self.active]={'seconds':elapsed if p else None,'winner':p['name'] if p else 'DNF'}
-        self.winner=p['name'] if p else 'DNF';self.phase='finished'
+        self.winner=p['name'] if p else 'DNF';self.phase='finished';self.calls=[]
     def lobby(self):
         if self.phase=='running':self.finish()
-        self.phase='lobby';self.active=None;self.world=None;self.mobs=[]
+        self.phase='lobby';self.active=None;self.world=None;self.mobs=[];self.calls=[]
     def reset(self):
         self.lobby();self.players.clear();self.records.clear();self.assignment=assign();self.winner=None
     def valid(self,x,y,r=.19):
@@ -110,6 +112,14 @@ class Arena:
         return n[0]+.5-p['x'],n[1]+.5-p['y']
     def event(self,p,kind):
         p['event']={'id':secrets.token_hex(6),'kind':kind}
+    def call(self,pid):
+        p=self.players.get(pid);now=time.monotonic()
+        if not p or p['cpu'] or self.phase!='running' or p['team']!=self.active or p['dead_until'] or not p['online']:return False
+        if now<p['call_ready']:return False
+        p['call_ready']=now+CALL_COOLDOWN
+        self.calls=[v for v in self.calls if v['until']>now]
+        self.calls.append({'id':secrets.token_hex(5),'slot':p['slot'],'team':p['team'],'name':p['name'],'x':p['x'],'y':p['y'],'until':now+CALL_DURATION})
+        return True
     def step(self,dt):
         if self.phase!='running':return
         now=time.monotonic();ps=[p for p in self.players.values() if p['team']==self.active]
@@ -181,7 +191,9 @@ class Arena:
         if spectator and self.world:
             out.update(world=self.world,mobs=self.mobs,players=[{k:q[k] for k in ('name','x','y','angle','cpu','deaths','dead_until')} for q in self.players.values() if q['team']==self.active])
         if p:
-            out['me']={'name':p['name'],'team':p['team'],'x':p['x'],'y':p['y'],'angle':p['angle'],'boost':max(0,p['boost']-now),'light':max(0,p['light']-now),'shield':max(0,p['shield']-now),'overview':max(0,p['overview']-now),'deaths':p['deaths'],'dead':max(0,p['dead_until']-now),'immune':max(0,p['immune']-now),'event':p['event']}
+            out['me']={'name':p['name'],'team':p['team'],'x':p['x'],'y':p['y'],'angle':p['angle'],'boost':max(0,p['boost']-now),'light':max(0,p['light']-now),'shield':max(0,p['shield']-now),'overview':max(0,p['overview']-now),'call_cd':max(0,p['call_ready']-now),'deaths':p['deaths'],'dead':max(0,p['dead_until']-now),'immune':max(0,p['immune']-now),'event':p['event']}
+            if self.phase=='running' and p['team']==self.active and not p['dead_until']:
+                out['calls']=[{'id':v['id'],'name':v['name'],'x':v['x'],'y':v['y'],'remaining':round(v['until']-now,2)} for v in self.calls if v['team']==p['team'] and v['slot']!=p['slot'] and v['until']>now]
             if self.world and p['team']==self.active:
                 # Do not transmit teammates' coordinates. Map is needed for client-side occlusion.
                 out.update(world={'grid':self.world['grid'],'exit':self.world['exit'],'theme':self.world['theme'],'items':[{'x':v['x'],'y':v['y']} for v in self.world['items'] if math.hypot(v['x']-p['x'],v['y']-p['y'])<(10 if p['light']>now else 8)]},mobs=[m for m in self.mobs if math.hypot(m['x']-p['x'],m['y']-p['y'])<11])
@@ -193,21 +205,25 @@ HTML=r"""<!doctype html><html lang="ko"><head><meta charset="utf-8"><meta name="
 #reward{position:absolute;z-index:7;top:19%;left:50%;transform:translateX(-50%);background:linear-gradient(135deg,#14251ce8,#080f0dd9);border:1px solid #a7dcb582;border-left:4px solid #c1f4ba;box-shadow:0 0 24px #a0f5a533;padding:14px 22px;text-align:center;pointer-events:none;min-width:210px}#reward b{display:block;letter-spacing:.12em;font-size:15px;color:#e1f9d0}#reward small{display:block;letter-spacing:0;color:#a9c3ad;margin-top:6px}#scare.faceMode{background:radial-gradient(ellipse,#101815e0,#000f)}#scare.faceMode svg{width:min(96vw,740px);height:98vh;filter:drop-shadow(0 0 36px #000);animation:faceAttack 1.1s ease-in-out both}@keyframes faceAttack{0%{transform:scale(.48) translateY(10%);opacity:0}11%{transform:scale(1.19) rotate(-3deg);opacity:1}24%{transform:scale(1.12) rotate(2deg)}60%{transform:scale(1.19) rotate(-1deg);opacity:1}100%{transform:scale(1.45);opacity:0}}#scare.handsMode{background:#0103034a;animation:handShade 3.3s both;overflow:hidden}#scare .hand{position:absolute;top:-9%;width:77vw;height:118%;filter:drop-shadow(0 0 30px #000f);will-change:transform}#scare .hand svg{width:100%;height:100%;max-width:none;filter:none;animation:none;overflow:visible}#scare .leftHand{left:-18%;transform-origin:left center;animation:leftGrab 3.3s cubic-bezier(.22,.8,.35,1) both}#scare .rightHand{right:-18%;transform-origin:right center;animation:rightGrab 3.3s cubic-bezier(.22,.8,.35,1) both}@keyframes leftGrab{0%{transform:translateX(-110%) rotate(75deg)}12%{transform:translateX(9%) rotate(65deg)}22%,78%{transform:translateX(12%) rotate(62deg)}100%{transform:translateX(-115%) rotate(80deg)}}@keyframes rightGrab{0%{transform:translateX(110%) scaleX(-1) rotate(75deg)}12%{transform:translateX(-9%) scaleX(-1) rotate(65deg)}22%,78%{transform:translateX(-12%) scaleX(-1) rotate(62deg)}100%{transform:translateX(115%) scaleX(-1) rotate(80deg)}}@keyframes handShade{0%,100%{opacity:0}12%,80%{opacity:1}}@media(orientation:portrait){#scare .hand{top:4%;width:105vw;height:92%}#scare .leftHand{left:-43%}#scare .rightHand{right:-43%}}
 #scare.deathMode{background:radial-gradient(ellipse,#501010e8,#020101);animation:none}#scare .deathGhost{position:absolute;inset:0;display:grid;place-items:center;opacity:.64;animation:deathFade 3s both}#scare .deathGhost svg{animation:none;width:min(94vw,660px);height:91vh;filter:contrast(1.2) saturate(.5)}#scare .deathText{position:absolute;left:0;right:0;bottom:24%;text-align:center;text-shadow:0 0 20px #000,0 3px 8px #000;color:#c7413c}#scare .deathText b{display:block;font-size:clamp(46px,12vw,110px);letter-spacing:.12em;font-family:Georgia,serif}#scare .deathText small{display:block;color:#e6c7ba;font-size:15px;margin-top:12px}@keyframes deathFade{0%{transform:scale(.75);opacity:1}22%{transform:scale(1.12);opacity:.85}100%{transform:scale(1.03);opacity:.13}}
 #operator .member{display:inline-flex;align-items:center;gap:2px;margin:2px;padding:3px 4px;background:#1b2422;border-radius:3px}#operator .member button{padding:0 4px;line-height:1.2;font-size:12px;color:#d28e85}#operator .line button{padding:8px 7px;font-size:11px}#operator .line{flex-wrap:wrap}#hud{max-width:calc(100vw - 32px)}#hud span{font-size:12px}#stick{touch-action:none}#view{touch-action:none}
-</style></head><body><canvas id="view"></canvas><header class="top"><strong>THE DARK MAZE <small id="mode"></small></strong><span class="clock" id="clock">00:00.00</span><div class="line"><button id="audio">SOUND ON</button><button id="fs">⛶</button><button id="back" class="hidden">LOBBY</button></div></header><div id="menu"></div><aside id="operator" class="hidden"></aside><div id="hud" class="hidden"></div><div id="liveRank" class="screenRank hidden"></div><div id="stick" class="hidden"><div id="knob"></div></div><div id="reward" class="hidden"></div><div id="scare" class="hidden"></div><div id="notice"></div><script>
+#callBtn{position:absolute;right:24px;bottom:max(32px,env(safe-area-inset-bottom));z-index:6;width:102px;height:102px;border-radius:50%;border:2px solid #91c4ce;background:#142d34e8;color:#d5f6ff;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:3px;touch-action:manipulation;box-shadow:0 0 20px #75cfdf26;padding:4px;letter-spacing:0}#callBtn b{font-size:12px;white-space:nowrap}#callBtn small{font-size:11px;color:#afe7ed;letter-spacing:.05em}#callBtn .callIcon{font-size:22px;line-height:1}#callBtn:disabled{opacity:.55;border-color:#617b83;box-shadow:none}#callBtn.hidden{display:none}@media(max-width:360px){#callBtn{width:86px;height:86px;right:14px;bottom:28px}#callBtn b{font-size:11px}}
+</style></head><body><canvas id="view"></canvas><header class="top"><strong>THE DARK MAZE <small id="mode"></small></strong><span class="clock" id="clock">00:00.00</span><div class="line"><button id="audio">SOUND ON</button><button id="fs">⛶</button><button id="back" class="hidden">LOBBY</button></div></header><div id="menu"></div><aside id="operator" class="hidden"></aside><div id="hud" class="hidden"></div><div id="liveRank" class="screenRank hidden"></div><div id="stick" class="hidden"><div id="knob"></div></div><button id="callBtn" class="hidden" type="button" aria-label="Call teammates"><span class="callIcon">◖))</span><b>I'M HERE!</b><small id="callTime">READY</small></button><div id="reward" class="hidden"></div><div id="scare" class="hidden"></div><div id="notice"></div><script>
 'use strict';
 const $=s=>document.querySelector(s), C=$('#view'),ctx=C.getContext('2d'),menu=$('#menu'),op=$('#operator'),hud=$('#hud'),stick=$('#stick'),knob=$('#knob'),notice=$('#notice'), role=new URLSearchParams(location.search).get('role')||'player', names=['RED','BLUE','GREEN','YELLOW','PURPLE','ORANGE','PINK','CYAN','WHITE','BLACK'],colors=['#e85b59','#629cfc','#60c895','#edc15d','#b58af5','#f18d4e','#e68cb1','#66d9de','#dddfe7','#8d96a8'];
-let S={phase:'lobby',teams:names.map((name,i)=>({name,color:colors[i],count:0,members:[]})),records:{}},socket,token=localStorage.getItem('darkMazeToken')||'',pin=sessionStorage.getItem('mazePin')||'',authed=false,connected=false,selected=0,practice=null,uiKey='',lastEvent='',audioCtx=null,muted=false,dx=0,dy=0,keys={},lastFoot=0,W=1,H=1, last=performance.now(), cam=null, lastWorld=null, ambient=null;
+let S={phase:'lobby',teams:names.map((name,i)=>({name,color:colors[i],count:0,members:[]})),records:{}},socket,token=localStorage.getItem('darkMazeToken')||'',pin=sessionStorage.getItem('mazePin')||'',authed=false,connected=false,selected=0,practice=null,uiKey='',lastEvent='',audioCtx=null,muted=false,dx=0,dy=0,keys={},lastFoot=0,W=1,H=1, last=performance.now(), cam=null, lastWorld=null, ambient=null,callPending=0,callSentUntil=0;
 $('#mode').textContent=role==='admin'?' / CONTROL':role==='screen'?' / BROADCAST':' / SURVIVAL';
 const esc=s=>String(s??'').replace(/[&<>"']/g,x=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[x]));
 const fmt=t=>t==null?'DNF':String(Math.floor(t/60)).padStart(2,'0')+':'+String(Math.floor(t%60)).padStart(2,'0')+'.'+String(Math.floor(t*100%100)).padStart(2,'0');
 function send(o){if(socket?.readyState===1)socket.send(JSON.stringify(o))}
-function connect(){socket=new WebSocket((location.protocol==='https:'?'wss://':'ws://')+location.host+'/ws');socket.onopen=()=>{connected=true;send({type:'hello',role,token,pin});notice.textContent='CONNECTED'};socket.onmessage=e=>{let m=JSON.parse(e.data);if(m.type==='state'){let old=S;S=m.data;authed=true;if(!S.me&&token&&role==='player'){token='';localStorage.removeItem('darkMazeToken')}if(practice&&S.phase==='running'&&S.me?.team===S.active){practice=null;cam=null;uiKey='';clearEffects();release()}if(old.phase==='running'&&S.phase!=='running'){clearEffects();release()}if(S.phase==='running'&&S.me?.team===S.active&&S.me?.event&&S.me.event.id!==lastEvent){lastEvent=S.me.event.id;scare(S.me.event.kind)}updateUI()}else if(m.type==='joined'){token=m.token;localStorage.setItem('darkMazeToken',token)}else if(m.type==='left'){token='';localStorage.removeItem('darkMazeToken');uiKey='';clearEffects()}else if(m.type==='error'){notice.textContent=m.message;if(m.auth){authed=false;pin='';sessionStorage.removeItem('mazePin');uiKey='';updateUI()}}};socket.onclose=()=>{connected=false;release();keys={};notice.textContent='RECONNECTING…';setTimeout(connect,1500)}}
-function clearEffects(){clearTimeout(scareTimer);clearTimeout(toastTimer);$('#scare').classList.add('hidden');$('#scare').innerHTML='';$('#reward').classList.add('hidden')}
+function connect(){socket=new WebSocket((location.protocol==='https:'?'wss://':'ws://')+location.host+'/ws');socket.onopen=()=>{connected=true;send({type:'hello',role,token,pin});notice.textContent='CONNECTED'};socket.onmessage=e=>{let m=JSON.parse(e.data);if(m.type==='state'){let old=S;S=m.data;authed=true;if(!S.me&&token&&role==='player'){token='';localStorage.removeItem('darkMazeToken')}if(practice&&S.phase==='running'&&S.me?.team===S.active){practice=null;cam=null;uiKey='';clearEffects();release()}if(old.phase==='running'&&S.phase!=='running'){clearEffects();release()}if(S.phase==='running'&&S.me?.team===S.active&&S.me?.event&&S.me.event.id!==lastEvent){lastEvent=S.me.event.id;scare(S.me.event.kind)}updateUI()}else if(m.type==='joined'){token=m.token;localStorage.setItem('darkMazeToken',token)}else if(m.type==='call_ack'){callPending=0;callSentUntil=performance.now()+1300;updateCallButton()}else if(m.type==='call_denied'){callPending=0;updateCallButton()}else if(m.type==='left'){token='';localStorage.removeItem('darkMazeToken');uiKey='';clearEffects()}else if(m.type==='error'){notice.textContent=m.message;if(m.auth){authed=false;pin='';sessionStorage.removeItem('mazePin');uiKey='';updateUI()}}};socket.onclose=()=>{connected=false;release();keys={};notice.textContent='RECONNECTING…';setTimeout(connect,1500)}}
+function updateCallButton(){let b=$('#callBtn'),p=S.me,active=role==='player'&&!practice&&connected&&S.phase==='running'&&p?.team===S.active&&!!S.world;b.classList.toggle('hidden',!active);if(!active)return;let cd=Math.ceil(p.call_cd||0),pending=performance.now()<callPending;b.disabled=!!(cd||p.dead||pending);$('#callTime').textContent=p.dead?'RESPAWNING':pending?'SENDING…':cd?cd+'s':'READY'}
+$('#callBtn').onclick=()=>{let b=$('#callBtn');if(b.disabled||b.classList.contains('hidden'))return;callPending=performance.now()+1000;send({type:'call'});updateCallButton()};
+function clearEffects(){callPending=0;callSentUntil=0;clearTimeout(scareTimer);clearTimeout(toastTimer);$('#scare').classList.add('hidden');$('#scare').innerHTML='';$('#reward').classList.add('hidden')}
 function exportRecords(){let rows=[['Rank','Team','Map','Time (seconds)','Winner']];let rr=Object.entries(S.records).sort((a,b)=>(a[1].seconds??Infinity)-(b[1].seconds??Infinity));rr.forEach(([i,r],n)=>rows.push([r.seconds==null?'DNF':n+1,names[i],(S.teams[i].map??-1)+1,r.seconds??'DNF',r.winner]));let csv=rows.map(r=>r.map(x=>'"'+String(x??'').replace(/^[=+@\-]/,"'function ranks(){").replace(/"/g,'""')+'"').join(',')).join('\r\n');let u=URL.createObjectURL(new Blob(['\ufeff',csv],{type:'text/csv;charset=utf-8'}));let a=document.createElement('a');a.href=u;a.download='THE_DARK_MAZE_results.csv';a.click();setTimeout(()=>URL.revokeObjectURL(u),1000)}
 function ranks(){let records=Object.entries(S.records||{}).sort((a,b)=>(a[1].seconds??Infinity)-(b[1].seconds??Infinity));return '<div id="rank"><small>LEADERBOARD / 기록</small>'+ (records.length?records.map(([i,r],n)=>'<div><b style="color:'+colors[i]+'">'+(r.seconds==null?'—':n+1)+'. '+names[i]+'</b><span>'+fmt(r.seconds)+'</span></div>').join(''):'<div>NO RECORDS YET</div>')+'</div>'}
 function teamButtons(){return '<div class="teams">'+S.teams.map((t,i)=>'<button class="team '+(selected===i?'selected':'')+'" style="--c:'+colors[i]+'" data-team="'+i+'" '+(t.count>=7||S.records[i]||S.phase==='running'&&S.active===i?'disabled':'')+'><b>'+t.name+'</b><span>'+t.count+'/7</span></button>').join('')+'</div>'}
 function title(){return '<div class="eyebrow">KNU · AFTER DARK · SEASON 01</div><h1>THE DARK<br>MAZE</h1><small>SEVEN ENTER. ONE MUST ESCAPE.</small>'}
 function updateUI(){
+ updateCallButton();
  let liveRank=$('#liveRank');liveRank.classList.toggle('hidden',!(role==='screen'&&S.phase==='running'));if(role==='screen'&&S.phase==='running'){let rk=JSON.stringify([S.records,S.active]);if(liveRank.dataset.key!==rk){liveRank.dataset.key=rk;liveRank.innerHTML='<div class="panel" style="width:290px"><small>NOW PLAYING</small><h2 style="color:'+colors[S.active]+'">'+names[S.active]+'</h2>'+ranks()+'</div>'}}let playing=role==='player'&&(practice||S.phase==='running'&&S.me?.team===S.active&&S.world);
  stick.classList.toggle('hidden',!playing);hud.classList.toggle('hidden',!playing);$('#back').classList.toggle('hidden',!practice);menu.classList.toggle('hidden',!!playing||((role==='screen'||role==='admin'&&authed)&&S.phase==='running'));
  if(playing){let p=practice?.me||S.me;let hkey=JSON.stringify([p.deaths,Math.ceil(p.light||0),Math.ceil(p.boost||0),Math.ceil(p.shield||0),Math.ceil(p.overview||0),Math.ceil(p.dead||0),(practice?.world||S.world).theme]);if(hud.dataset.key!==hkey){hud.dataset.key=hkey;hud.innerHTML='<span>'+esc((practice?.world||S.world).theme)+' · '+environment((practice?.world||S.world).theme).label+'</span><span>DEATHS '+(p.deaths||0)+'</span>'+[['light','LIGHT'],['boost','SPEED'],['shield','SHIELD'],['overview','MAP REVEAL']].filter(([k])=>p[k]>0).map(([k,n])=>'<span>'+n+' '+Math.ceil(p[k])+'s</span>').join('')+(p.dead>0?'<span>RESPAWN '+Math.ceil(p.dead)+'s</span>':'')}return}
@@ -450,17 +466,33 @@ function mapReveal(w,p,t,cx,cy){
  ctx.fillStyle='#fff2a1';ctx.beginPath();ctx.arc(px,py,r,0,Math.PI*2);ctx.fill();ctx.strokeStyle='#111b18';ctx.lineWidth=1.5;ctx.stroke();ctx.fillStyle='#fff7ca';ctx.fillText('YOU',px,py+r+12);
  ctx.fillStyle='#ffdf55';ctx.font='bold 15px monospace';ctx.fillText('RARE · MAP REVEAL  '+Math.ceil(remaining)+'s',W/2,Math.max(140,(H-full*n)/2-15));ctx.restore()
 }
+function drawCalls(me,t,cx,cy,now){
+ if(me.dead||practice)return;
+ ctx.save();ctx.font='bold 13px system-ui,sans-serif';ctx.textAlign='center';ctx.textBaseline='middle';let centerX=cx+me.x*t,centerY=cy+me.y*t,placed=[];
+ for(let c of S.calls||[]){if(c.remaining<=0)continue;let tx=cx+c.x*t,ty=cy+c.y*t,dx=tx-centerX,dy=ty-centerY,L=Math.hypot(dx,dy)||1,ux=dx/L,uy=dy/L;
+  // If the caller is beyond the viewport, attach the speech bubble to the matching edge.
+  let bw=116,bh=44,left=68,right=W-68,top=148,bottom=Math.max(top+10,H-180);
+  let inside=tx>=left&&tx<=right&&ty>=top+38&&ty<=bottom+38;
+  let x,y;if(inside){x=tx;y=ty-38}else{let ox=Math.max(left,Math.min(right,centerX)),oy=Math.max(top,Math.min(bottom,centerY));let limits=[ux>0?(right-ox)/ux:ux<0?(left-ox)/ux:Infinity,uy>0?(bottom-oy)/uy:uy<0?(top-oy)/uy:Infinity];let d=Math.max(0,Math.min(...limits));x=ox+ux*d;y=oy+uy*d;}
+  for(let j=0;j<placed.length;j++){let q=placed[j];if(Math.abs(x-q.x)<bw&&Math.abs(y-q.y)<bh+4){let ny=y+bh+6;if(ny>bottom)ny=y-bh-6;y=Math.max(top,Math.min(bottom,ny))}}placed.push({x,y});
+  let a=Math.max(.15,Math.min(1,c.remaining*3));ctx.globalAlpha=a;ctx.shadowColor='#91d5ed';ctx.shadowBlur=12;ctx.fillStyle='#142e38';ctx.strokeStyle='#b0eaff';ctx.lineWidth=1.6;ctx.beginPath();ctx.roundRect(x-bw/2,y-bh/2,bw,bh,9);ctx.fill();ctx.stroke();ctx.shadowBlur=0;
+  let ax=inside?0:ux,ay=inside?1:uy,den=Math.max(Math.abs(ax)/(bw/2),Math.abs(ay)/(bh/2),.001),sx=x+ax/den,sy=y+ay/den;ctx.fillStyle='#b0eaff';ctx.beginPath();ctx.moveTo(sx-ay*6,sy+ax*6);ctx.lineTo(sx+ax*13,sy+ay*13);ctx.lineTo(sx+ay*6,sy-ax*6);ctx.closePath();ctx.fill();
+  ctx.fillStyle='#ecfcff';ctx.font='bold 14px system-ui,sans-serif';ctx.fillText("I'M HERE!",x,y-5);ctx.fillStyle='#b0d4dc';ctx.font='10px system-ui,sans-serif';ctx.fillText(String(c.name).slice(0,15),x,y+11);
+ }
+ if(now<callSentUntil){ctx.globalAlpha=Math.min(1,(callSentUntil-now)/300);ctx.fillStyle='#d1f6ff';ctx.font='bold 13px system-ui,sans-serif';ctx.fillText('CALL SENT',W/2,H-153)}
+ ctx.restore()
+}
 function frame(now){let dt=Math.min(.05,(now-last)/1000);last=now;if(practice){practiceStep(dt);if(practice)updateUI()}let me=practice?.me||(role==='player'&&S.me?.team===S.active?S.me:null),w=practice?.world||S.world,playing=!!practice||S.phase==='running';let spec=role!=='player'&&playing&&w;ctx.clearRect(0,0,W,H);ctx.fillStyle='#020404';ctx.fillRect(0,0,W,H);
  if(w&&playing&&(me||spec)){let t=spec?Math.min((W-(role!=='player'&&W>700?350:20))/w.grid.length,(H-90)/w.grid.length):Math.min(72,Math.max(42,Math.min(W,H)/8.5))*(me?.light>0?.67:1);let cx=spec?(W-(role!=='player'&&W>700?350:0)-t*w.grid.length)/2:W/2-me.x*t,cy=spec?(H-t*w.grid.length)/2+20:H/2-me.y*t;
  if(me){if(!cam||cam.t!==t||lastWorld!==w.theme||Math.hypot(cam.x-cx,cam.y-cy)>t*4)cam={x:cx,y:cy,t};else{cam.x+=(cx-cam.x)*Math.min(1,dt*15);cam.y+=(cy-cam.y)*Math.min(1,dt*15)}cx=cam.x;cy=cam.y;lastWorld=w.theme}
- ctx.save();ctx.translate(cx,cy);if(me){polyLight(w.grid,me,t)}floorMap(w,t);objects(w,t,practice?.mobs||S.mobs||[],spec?S.players||[]:[],null);if(me){let x=me.x*t,y=me.y*t,g=ctx.createRadialGradient(x,y,t*.4,x,y,t*(me.light>0?9.2:5.3));g.addColorStop(0,environment(w.theme).light+'25');g.addColorStop(.45,'#0001');g.addColorStop(1,'#000d');ctx.fillStyle=g;ctx.fillRect(x-t*12,y-t*12,t*24,t*24);for(let i=0;i<5;i++){let a=now*.00013+i*1.7,xx=x+Math.cos(a)*t*(2+i*.6),yy=y+Math.sin(a*.8)*t*2.4,r=t*(1.1+i*.12);let fog=ctx.createRadialGradient(xx,yy,0,xx,yy,r);fog.addColorStop(0,environment(w.theme).fog+'14');fog.addColorStop(1,environment(w.theme).fog+'00');ctx.fillStyle=fog;ctx.fillRect(xx-r,yy-r,r*2,r*2)}}ctx.restore();if(me){ctx.save();ctx.translate(cx,cy);if(!me.dead)human(me,t,(Math.hypot(...input())>.1?1:0));ctx.restore();vignette();let enemies=practice?.mobs||S.mobs||[];let nearest=enemies.reduce((best,m)=>Math.hypot(m.x-me.x,m.y-me.y)<(best?Math.hypot(best.x-me.x,best.y-me.y):Infinity)?m:best,null);chaseMusic(nearest?Math.hypot(nearest.x-me.x,nearest.y-me.y):Infinity,!!me.dead);if(nearest&&!me.dead){let dist=Math.hypot(nearest.x-me.x,nearest.y-me.y),panic=Math.max(0,Math.min(1,((nearest.speed||1.55)-1.55)/2.6));if(dist<8&&now-lastGrowl>Math.max(720,2200+dist*55-panic*1450)){monsterVoice(Math.max(.12,1-dist/8),panic);lastGrowl=now}}let [x,y]=input();if(!me.dead&&Math.hypot(x,y)>.15&&now-lastFoot>320){sound('foot');lastFoot=now}}if(me&&me.overview>0&&!me.dead)mapReveal(w,me,t,cx,cy);if(spec){chaseMusic(Infinity);ctx.fillStyle='#b1b7a8';ctx.font='16px monospace';ctx.textAlign='left';ctx.fillText(w.theme+' · '+environment(w.theme).label+' / '+names[S.active],18,72)}
+ ctx.save();ctx.translate(cx,cy);if(me){polyLight(w.grid,me,t)}floorMap(w,t);objects(w,t,practice?.mobs||S.mobs||[],spec?S.players||[]:[],null);if(me){let x=me.x*t,y=me.y*t,g=ctx.createRadialGradient(x,y,t*.4,x,y,t*(me.light>0?9.2:5.3));g.addColorStop(0,environment(w.theme).light+'25');g.addColorStop(.45,'#0001');g.addColorStop(1,'#000d');ctx.fillStyle=g;ctx.fillRect(x-t*12,y-t*12,t*24,t*24);for(let i=0;i<5;i++){let a=now*.00013+i*1.7,xx=x+Math.cos(a)*t*(2+i*.6),yy=y+Math.sin(a*.8)*t*2.4,r=t*(1.1+i*.12);let fog=ctx.createRadialGradient(xx,yy,0,xx,yy,r);fog.addColorStop(0,environment(w.theme).fog+'14');fog.addColorStop(1,environment(w.theme).fog+'00');ctx.fillStyle=fog;ctx.fillRect(xx-r,yy-r,r*2,r*2)}}ctx.restore();if(me){ctx.save();ctx.translate(cx,cy);if(!me.dead)human(me,t,(Math.hypot(...input())>.1?1:0));ctx.restore();vignette();let enemies=practice?.mobs||S.mobs||[];let nearest=enemies.reduce((best,m)=>Math.hypot(m.x-me.x,m.y-me.y)<(best?Math.hypot(best.x-me.x,best.y-me.y):Infinity)?m:best,null);chaseMusic(nearest?Math.hypot(nearest.x-me.x,nearest.y-me.y):Infinity,!!me.dead);if(nearest&&!me.dead){let dist=Math.hypot(nearest.x-me.x,nearest.y-me.y),panic=Math.max(0,Math.min(1,((nearest.speed||1.55)-1.55)/2.6));if(dist<8&&now-lastGrowl>Math.max(720,2200+dist*55-panic*1450)){monsterVoice(Math.max(.12,1-dist/8),panic);lastGrowl=now}}let [x,y]=input();if(!me.dead&&Math.hypot(x,y)>.15&&now-lastFoot>320){sound('foot');lastFoot=now}}if(me&&me.overview>0&&!me.dead)mapReveal(w,me,t,cx,cy);if(me&&!practice)drawCalls(me,t,cx,cy,now);if(spec){chaseMusic(Infinity);ctx.fillStyle='#b1b7a8';ctx.font='16px monospace';ctx.textAlign='left';ctx.fillText(w.theme+' · '+environment(w.theme).label+' / '+names[S.active],18,72)}
  }else{chaseMusic(Infinity);backdrop()}
  $('#clock').textContent=fmt(practice?(now-practice.start)/1000:S.elapsed||0);requestAnimationFrame(frame)}
 connect();updateUI();requestAnimationFrame(frame);
 </script></body></html>"""
 
 async def index(req):return web.Response(text=HTML,content_type='text/html',headers={'Cache-Control':'no-store, max-age=0'})
-async def health(req):return web.json_response({'ok':True,'version':'2.8.0','maps':5,'capacity':70})
+async def health(req):return web.json_response({'ok':True,'version':'2.9.0','maps':5,'capacity':70})
 async def qr(req):
     url=os.getenv('PUBLIC_URL') or ('https://'+req.host if req.headers.get('X-Forwarded-Proto')=='https' else ('http://'+req.host))
     im=qrcode.make(url);b=io.BytesIO();im.save(b,format='PNG');return web.Response(body=b.getvalue(),content_type='image/png')
@@ -489,6 +521,9 @@ async def ws(req):
                     pid=a.new(name,t);a.players[pid]['online']=True;a.sockets[sock]=(role,pid);await sock.send_json({'type':'joined','token':pid})
                 elif role=='player' and kind=='leave' and pid in a.players:
                     p=a.players[pid];a.remove(p['team'],p['slot']);pid=None;a.sockets[sock]=(role,None);await sock.send_json({'type':'left'})
+                elif role=='player' and kind=='call' and pid in a.players:
+                    if a.call(pid):await sock.send_json({'type':'call_ack'})
+                    else:await sock.send_json({'type':'call_denied'})
                 elif role=='player' and kind=='move' and pid in a.players:
                     p=a.players[pid];x=float(m.get('x',0));y=float(m.get('y',0))
                     if math.isfinite(x) and math.isfinite(y):p.update(dx=max(-1,min(1,x)),dy=max(-1,min(1,y)),last=time.monotonic())
@@ -545,7 +580,11 @@ async def test():
     p['immune']=0;p['shield']=time.monotonic()+5;unit.mobs=[{'x':p['x'],'y':p['y'],'angle':0}];unit.step(.05);assert not p['shield'] and p['deaths']==0
     p['immune']=0;unit.mobs=[{'x':p['x'],'y':p['y'],'angle':0}];unit.step(.05);assert p['deaths']==1 and p['dead_until']>time.monotonic() and p['overview']==0;old=(p['x'],p['y']);p['dx']=1;unit.step(.05);assert (p['x'],p['y'])==old
     p['dead_until']=time.monotonic()-.01;unit.step(.05);assert not p['dead_until'] and [p['x'],p['y']]==unit.world['starts'][0]
-    unit.finish();assert unit.records[0]['seconds'] is None
+    unit.players[ids[0]]['online']=True;other=unit.new('Other team',1);assert unit.call(ids[0]);assert not unit.call(ids[0]);assert unit.snapshot('player',ids[0])['me']['call_cd']>19
+    assert len(unit.snapshot('player',ids[1])['calls'])==1 and not unit.snapshot('player',ids[0])['calls'] and 'calls' not in unit.snapshot('player',other)
+    unit.calls[0]['until']=time.monotonic()-1;assert not unit.snapshot('player',ids[1])['calls'];unit.players[ids[0]]['call_ready']=0;unit.players[ids[0]]['dead_until']=time.monotonic()+1;assert not unit.call(ids[0]);unit.players[ids[0]]['dead_until']=0;assert unit.call(ids[0]);
+    unit.finish();assert unit.records[0]['seconds'] is None and not unit.calls
+    print('PASS: teammate-only directional calls, 20-second cooldown, 3-second expiry, dead player restriction and round reset')
     for i,kind in enumerate(ENEMY_TYPES):
         wave=Arena();wave.assignment[0]=i;wave.fill(0);wave.begin(0);wave.next_mob=0;wave.step(.05)
         assert len(wave.mobs)==INITIAL_ENEMIES and all(m['kind']==kind for m in wave.mobs)
@@ -574,6 +613,7 @@ async def test():
         arena=a['arena'];assert len(arena.players)==70;assert sorted(arena.assignment)==[0,0,1,1,2,2,3,3,4,4]
         await admin.send_json({'type':'start','team':0});await asyncio.sleep(.15);assert arena.phase=='running'
         pid,p=next(iter(arena.players.items()));private=arena.snapshot('player',pid);assert 'players' not in private and 'starts' not in private['world'];assert all('kind' not in it for it in private['world']['items']);assert len(arena.snapshot('screen')['players'])==7
+        await clients[0].send_json({'type':'call'});await asyncio.sleep(.12);assert arena.players[pid]['call_ready']>time.monotonic()+18 and len(arena.snapshot('player',list(arena.players)[1])['calls'])==1 and 'calls' not in arena.snapshot('player',list(arena.players)[7]);
         p['x'],p['y']=arena.world['exit'];arena.step(.05);assert arena.phase=='finished' and arena.records[0]['winner']==p['name']
         arena.lobby();await admin.send_json({'type':'remove','team':1,'slot':0});await asyncio.sleep(.1);assert arena.counts(1)==6
         await admin.send_json({'type':'fill','team':1});await asyncio.sleep(.1);assert arena.counts(1)==7 and any(p['cpu'] for p in arena.players.values() if p['team']==1)
