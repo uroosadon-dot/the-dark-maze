@@ -56,6 +56,7 @@ def make_map(i):
     # Independently roll each pickup 51/49. Teams paired on this maze share
     # the same generated layout, preserving fair and identical conditions.
     loot_rng=random.Random()
+    items=items[:32]
     placed=[]
     for p in items:
         placed.append({'x':p[0]+.5,'y':p[1]+.5,'kind':roll_item_kind(loot_rng)})
