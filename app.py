@@ -55,15 +55,22 @@ class Arena:
         self.players={};self.sockets={};self.assignment=assign();self.records={};self.active=None;self.phase='lobby';self.start=0;self.world=None;self.mobs=[];self.tick=0;self.winner=None;self.next_mob=0
     def counts(self,t):return sum(p['team']==t for p in self.players.values())
     def new(self,name,t,cpu=False):
-        if self.counts(t)>=7 or self.phase=='running' and t==self.active:raise ValueError('Team unavailable / 팀 정원 초과 또는 경기 중')
+        if t in self.records or self.counts(t)>=7 or self.phase=='running' and t==self.active:raise ValueError('Team unavailable / 팀 정원 초과 또는 경기 중')
         pid=secrets.token_urlsafe(16)
         used={p['slot'] for p in self.players.values() if p['team']==t}
         slot=next(i for i in range(7) if i not in used)
         self.players[pid]={'name':name[:24],'team':t,'slot':slot,'cpu':cpu,'online':cpu,'x':0,'y':0,'dx':0,'dy':0,'angle':0,'boost':0,'light':0,'shield':0,'immune':0,'dead_until':0,'event':None,'last':0,'deaths':0}
         return pid
+    def fill(self,t):
+        if self.phase=='running' or t in self.records:raise ValueError('Team unavailable')
+        for i in range(7-self.counts(t)):self.new('CPU '+str(self.counts(t)+1),t,True)
+    def remove(self,t,slot):
+        if self.phase=='running' and t==self.active or t in self.records:raise ValueError('Team locked')
+        pid=next((pid for pid,p in self.players.items() if p['team']==t and p['slot']==slot),None)
+        if pid is not None:self.players.pop(pid)
     def begin(self,t):
         if self.phase=='running' or t in self.records or self.counts(t)!=7:raise ValueError('Exactly 7 members required; recorded teams cannot replay.')
-        self.active=t;self.phase='running';self.start=time.monotonic();self.world=clone(MAPS[self.assignment[t]]);self.mobs=[];self.winner=None;self.next_mob=self.start+5
+        self.active=t;self.phase='running';self.start=time.monotonic();self.world=clone(MAPS[self.assignment[t]]);self.rng=random.Random(9817+self.assignment[t]);self.mobs=[];self.winner=None;self.next_mob=self.start+5
         for p in self.players.values():
             if p['team']==t:
                 p.pop('way',None)
@@ -109,7 +116,7 @@ class Arena:
                 p['x'],p['y']=self.world['starts'][p['slot']];p.update(dead_until=0,immune=now+3,dx=0,dy=0,last=0);self.event(p,'respawn')
             dx,dy=p['dx'],p['dy']
             if p['cpu']:
-                dx,dy=self.next_step(p,(int(ex[0]),int(ex[1])));mag=math.hypot(dx,dy);dx,dy=(dx/mag,dy/mag) if mag>.04 else (0,0)
+                dx,dy=self.next_step(p,(int(ex[0]),int(ex[1])));mag=math.hypot(dx,dy);step=min(1,mag/max(.001,1.8*dt*(1.45 if p['boost']>now else 1)));dx,dy=(dx/mag*step,dy/mag*step) if mag>.025 else (0,0)
             elif now-p['last']>.35:dx=dy=0
             self.move(p,dx,dy,(1.8 if p['cpu'] else 3.0)*(1.45 if p['boost']>now else 1),dt)
             for it in self.world['items'][:]:
@@ -120,14 +127,14 @@ class Arena:
                     elif k==2:p['shield']=now+20;self.event(p,'armor')
                     elif k==3:
                         others=[v for v in ps if v is not p and not v['cpu']]
-                        target=random.choice(others) if others and random.random()>.25 else p;self.event(target,random.choice(['prank','hands']));self.event(p,'sent') if target is not p else None
+                        target=self.rng.choice(others) if others and self.rng.random()>.25 else p;self.event(target,self.rng.choice(['prank','hands']));self.event(p,'sent') if target is not p else None
                     elif k==4:self.event(p,'prank')
                     else:self.event(p,'hands')
             if math.hypot(p['x']-ex[0],p['y']-ex[1])<.43:self.finish(p);return
         if now>=self.next_mob and len(self.mobs)<3:
             cells=[(x+.5,y+.5) for y,row in enumerate(self.world['grid']) for x,v in enumerate(row) if not v and all(math.hypot(x+.5-p['x'],y+.5-p['y'])>5 for p in ps)]
             if cells:
-                x,y=random.choice(cells);self.mobs.append({'x':x,'y':y,'angle':0,'chase':0,'speed':1.55,'trail':[],'target_slot':None,'last_mark':now})
+                x,y=self.rng.choice(cells);self.mobs.append({'x':x,'y':y,'angle':0,'chase':0,'speed':1.55,'trail':[],'target_slot':None,'last_mark':now})
             self.next_mob=now+18
         for m in self.mobs:
             living=[p for p in ps if not p['dead_until']]
@@ -138,8 +145,11 @@ class Arena:
                 m['target_slot']=p['slot'];m['chase']=0
             m['chase']=min(20,m.get('chase',0)+dt) if distance<9 else max(0,m.get('chase',0)-dt*1.5)
             m['speed']=chase_speed(m['chase'])
-            dx,dy=self.next_step(m,(int(p['x']),int(p['y'])));mag=math.hypot(dx,dy)
-            if mag>.05:self.move(m,dx/mag,dy/mag,m['speed'],dt)
+            if (int(m['x']),int(m['y']))==(int(p['x']),int(p['y'])):dx,dy=p['x']-m['x'],p['y']-m['y']
+            else:dx,dy=self.next_step(m,(int(p['x']),int(p['y'])))
+            mag=math.hypot(dx,dy)
+            if mag>.025:
+                step=min(1,mag/max(.001,m['speed']*dt));self.move(m,dx/mag*step,dy/mag*step,m['speed'],dt)
             if now-m.get('last_mark',0)>.27:
                 marks=m.setdefault('trail',[]);marks.append([round(m['x'],2),round(m['y'],2)]);del marks[:-20];m['last_mark']=now
             for p in ps:
@@ -149,9 +159,9 @@ class Arena:
                         p.update(dead_until=now+3,dx=0,dy=0,boost=0,light=0,shield=0);p['deaths']+=1;p.pop('way',None);m['chase']=0;m['speed']=chase_speed(0);self.event(p,'caught')
     def snapshot(self,role,pid=None):
         now=time.monotonic();p=self.players.get(pid);spectator=role in ('admin','screen')
-        out={'phase':self.phase,'active':self.active,'records':self.records,'winner':self.winner,'elapsed':round(now-self.start,2) if self.phase=='running' else (self.records.get(self.active,{}).get('seconds') or 0),'teams':[{'name':t,'color':COLORS[i],'count':self.counts(i),'map':self.assignment[i] if spectator else None,'members':[{'name':q['name'],'cpu':q['cpu'],'online':q['online']} for q in self.players.values() if q['team']==i] if role=='admin' else []} for i,t in enumerate(TEAMS)]}
+        out={'phase':self.phase,'active':self.active,'records':self.records,'winner':self.winner,'elapsed':round(now-self.start,2) if self.phase=='running' else (self.records.get(self.active,{}).get('seconds') or 0),'teams':[{'name':t,'color':COLORS[i],'count':self.counts(i),'map':self.assignment[i] if spectator else None,'members':[{'name':q['name'],'cpu':q['cpu'],'online':q['online'],'slot':q['slot']} for q in self.players.values() if q['team']==i] if role=='admin' else []} for i,t in enumerate(TEAMS)]}
         if spectator and self.world:
-            out.update(world=self.world,mobs=self.mobs,players=[{k:q[k] for k in ('name','x','y','angle','cpu','deaths')} for q in self.players.values() if q['team']==self.active])
+            out.update(world=self.world,mobs=self.mobs,players=[{k:q[k] for k in ('name','x','y','angle','cpu','deaths','dead_until')} for q in self.players.values() if q['team']==self.active])
         if p:
             out['me']={'name':p['name'],'team':p['team'],'x':p['x'],'y':p['y'],'angle':p['angle'],'boost':max(0,p['boost']-now),'light':max(0,p['light']-now),'shield':max(0,p['shield']-now),'deaths':p['deaths'],'dead':max(0,p['dead_until']-now),'immune':max(0,p['immune']-now),'event':p['event']}
             if self.world and p['team']==self.active:
@@ -167,32 +177,33 @@ HTML=r"""<!doctype html><html lang="ko"><head><meta charset="utf-8"><meta name="
 </style></head><body><canvas id="view"></canvas><header class="top"><strong>THE DARK MAZE <small id="mode"></small></strong><span class="clock" id="clock">00:00.00</span><div class="line"><button id="audio">SOUND ON</button><button id="fs">⛶</button><button id="back" class="hidden">LOBBY</button></div></header><div id="menu"></div><aside id="operator" class="hidden"></aside><div id="hud" class="hidden"></div><div id="liveRank" class="screenRank hidden"></div><div id="stick" class="hidden"><div id="knob"></div></div><div id="reward" class="hidden"></div><div id="scare" class="hidden"></div><div id="notice"></div><script>
 'use strict';
 const $=s=>document.querySelector(s), C=$('#view'),ctx=C.getContext('2d'),menu=$('#menu'),op=$('#operator'),hud=$('#hud'),stick=$('#stick'),knob=$('#knob'),notice=$('#notice'), role=new URLSearchParams(location.search).get('role')||'player', names=['RED','BLUE','GREEN','YELLOW','PURPLE','ORANGE','PINK','CYAN','WHITE','BLACK'],colors=['#e85b59','#629cfc','#60c895','#edc15d','#b58af5','#f18d4e','#e68cb1','#66d9de','#dddfe7','#8d96a8'];
-let S={phase:'lobby',teams:names.map((name,i)=>({name,color:colors[i],count:0,members:[]})),records:{}},socket,token=localStorage.getItem('darkMazeToken')||'',pin=sessionStorage.getItem('mazePin')||'',authed=false,selected=0,practice=null,uiKey='',lastEvent='',audioCtx=null,muted=false,dx=0,dy=0,keys={},lastFoot=0,W=1,H=1, last=performance.now(), cam=null, lastWorld=null, ambient=null;
+let S={phase:'lobby',teams:names.map((name,i)=>({name,color:colors[i],count:0,members:[]})),records:{}},socket,token=localStorage.getItem('darkMazeToken')||'',pin=sessionStorage.getItem('mazePin')||'',authed=false,connected=false,selected=0,practice=null,uiKey='',lastEvent='',audioCtx=null,muted=false,dx=0,dy=0,keys={},lastFoot=0,W=1,H=1, last=performance.now(), cam=null, lastWorld=null, ambient=null;
 $('#mode').textContent=role==='admin'?' / CONTROL':role==='screen'?' / BROADCAST':' / SURVIVAL';
 const esc=s=>String(s??'').replace(/[&<>"']/g,x=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[x]));
 const fmt=t=>t==null?'DNF':String(Math.floor(t/60)).padStart(2,'0')+':'+String(Math.floor(t%60)).padStart(2,'0')+'.'+String(Math.floor(t*100%100)).padStart(2,'0');
 function send(o){if(socket?.readyState===1)socket.send(JSON.stringify(o))}
-function connect(){socket=new WebSocket((location.protocol==='https:'?'wss://':'ws://')+location.host+'/ws');socket.onopen=()=>{send({type:'hello',role,token,pin});notice.textContent='CONNECTED'};socket.onmessage=e=>{let m=JSON.parse(e.data);if(m.type==='state'){S=m.data;authed=true;if(practice&&S.phase==='running'&&S.me?.team===S.active){practice=null;cam=null;uiKey=''}if(S.me?.event&&S.me.event.id!==lastEvent){lastEvent=S.me.event.id;scare(S.me.event.kind)}updateUI()}else if(m.type==='joined'){token=m.token;localStorage.setItem('darkMazeToken',token)}else if(m.type==='error'){notice.textContent=m.message;if(m.auth){authed=false;pin='';sessionStorage.removeItem('mazePin');uiKey='';updateUI()}}};socket.onclose=()=>{notice.textContent='RECONNECTING…';setTimeout(connect,1500)}}
+function connect(){socket=new WebSocket((location.protocol==='https:'?'wss://':'ws://')+location.host+'/ws');socket.onopen=()=>{connected=true;send({type:'hello',role,token,pin});notice.textContent='CONNECTED'};socket.onmessage=e=>{let m=JSON.parse(e.data);if(m.type==='state'){let old=S;S=m.data;authed=true;if(!S.me&&token&&role==='player'){token='';localStorage.removeItem('darkMazeToken')}if(practice&&S.phase==='running'&&S.me?.team===S.active){practice=null;cam=null;uiKey='';clearEffects();release()}if(old.phase==='running'&&S.phase!=='running'){clearEffects();release()}if(S.phase==='running'&&S.me?.team===S.active&&S.me?.event&&S.me.event.id!==lastEvent){lastEvent=S.me.event.id;scare(S.me.event.kind)}updateUI()}else if(m.type==='joined'){token=m.token;localStorage.setItem('darkMazeToken',token)}else if(m.type==='left'){token='';localStorage.removeItem('darkMazeToken');uiKey='';clearEffects()}else if(m.type==='error'){notice.textContent=m.message;if(m.auth){authed=false;pin='';sessionStorage.removeItem('mazePin');uiKey='';updateUI()}}};socket.onclose=()=>{connected=false;release();keys={};notice.textContent='RECONNECTING…';setTimeout(connect,1500)}}
+function clearEffects(){clearTimeout(scareTimer);clearTimeout(toastTimer);$('#scare').classList.add('hidden');$('#scare').innerHTML='';$('#reward').classList.add('hidden')}
 function ranks(){let records=Object.entries(S.records||{}).sort((a,b)=>(a[1].seconds??Infinity)-(b[1].seconds??Infinity));return '<div id="rank"><small>LEADERBOARD / 기록</small>'+ (records.length?records.map(([i,r],n)=>'<div><b style="color:'+colors[i]+'">'+(r.seconds==null?'—':n+1)+'. '+names[i]+'</b><span>'+fmt(r.seconds)+'</span></div>').join(''):'<div>NO RECORDS YET</div>')+'</div>'}
 function teamButtons(){return '<div class="teams">'+S.teams.map((t,i)=>'<button class="team '+(selected===i?'selected':'')+'" style="--c:'+colors[i]+'" data-team="'+i+'"><b>'+t.name+'</b><span>'+t.count+'/7</span></button>').join('')+'</div>'}
 function title(){return '<div class="eyebrow">KNU · AFTER DARK · SEASON 01</div><h1>THE DARK<br>MAZE</h1><small>SEVEN ENTER. ONE MUST ESCAPE.</small>'}
 function updateUI(){
  let liveRank=$('#liveRank');liveRank.classList.toggle('hidden',!(role==='screen'&&S.phase==='running'));if(role==='screen'&&S.phase==='running'){let rk=JSON.stringify([S.records,S.active]);if(liveRank.dataset.key!==rk){liveRank.dataset.key=rk;liveRank.innerHTML='<div class="panel" style="width:290px"><small>NOW PLAYING</small><h2 style="color:'+colors[S.active]+'">'+names[S.active]+'</h2>'+ranks()+'</div>'}}let playing=role==='player'&&(practice||S.phase==='running'&&S.me?.team===S.active&&S.world);
  stick.classList.toggle('hidden',!playing);hud.classList.toggle('hidden',!playing);$('#back').classList.toggle('hidden',!practice);menu.classList.toggle('hidden',!!playing||((role==='screen'||role==='admin'&&authed)&&S.phase==='running'));
- if(playing){let p=practice?.me||S.me;hud.innerHTML='<span>'+esc((practice?.world||S.world).theme)+' · '+environment((practice?.world||S.world).theme).label+'</span><span>RESPAWNS '+(p.deaths||0)+'</span>'+[['light','LIGHT'],['boost','SPEED'],['shield','SHIELD']].filter(([k])=>p[k]>0).map(([k,n])=>'<span>'+n+' '+Math.ceil(p[k])+'s</span>').join('');return}
+ if(playing){let p=practice?.me||S.me;let hkey=JSON.stringify([p.deaths,Math.ceil(p.light||0),Math.ceil(p.boost||0),Math.ceil(p.shield||0),Math.ceil(p.dead||0),(practice?.world||S.world).theme]);if(hud.dataset.key!==hkey){hud.dataset.key=hkey;hud.innerHTML='<span>'+esc((practice?.world||S.world).theme)+' · '+environment((practice?.world||S.world).theme).label+'</span><span>DEATHS '+(p.deaths||0)+'</span>'+[['light','LIGHT'],['boost','SPEED'],['shield','SHIELD']].filter(([k])=>p[k]>0).map(([k,n])=>'<span>'+n+' '+Math.ceil(p[k])+'s</span>').join('')+(p.dead>0?'<span>RESPAWN '+Math.ceil(p.dead)+'s</span>':'')}return}
  let key=JSON.stringify([role,authed,S.phase,S.active,S.me?.name,S.me?.team,S.teams,S.records,selected,S.winner]);
  if(key!==uiKey){uiKey=key;
  if(role==='admin'&&!authed){menu.innerHTML=title()+'<form id="login" class="panel"><h2>CONTROL ROOM</h2><input id="pin" type="password" placeholder="Operator PIN" required><button class="primary">UNLOCK</button></form>';$('#login').onsubmit=e=>{e.preventDefault();pin=$('#pin').value;sessionStorage.setItem('mazePin',pin);send({type:'hello',role,pin})}}
  else if(role==='admin'){menu.innerHTML=title()+ranks()+'<small>SELECT A TEAM IN CONTROL PANEL</small>'}
  else if(role==='screen'){menu.innerHTML=title()+'<div class="screenTitle"><div class="panel" style="width:auto;align-items:center;text-align:center"><img id="qr" src="/qr"><b>SCAN TO ENTER / 참가 QR</b><small>'+esc(location.host)+'</small></div>'+ranks()+'</div>'+(S.phase==='finished'?'<h2 style="color:'+colors[S.active]+'">'+names[S.active]+' · '+fmt(S.records[S.active]?.seconds)+'</h2>':'')}
  else if(!S.me){let old=$('#name')?.value||'';menu.innerHTML=title()+'<form id="join" class="panel"><h2>ENTER THE FACILITY</h2><input id="name" maxlength="24" placeholder="이름 / Your name" required>'+teamButtons()+'<button class="primary">JOIN TEAM / 참가</button><button type="button" id="practice">TRAINING / 연습</button></form>';$('#name').value=old;menu.querySelectorAll('[data-team]').forEach(b=>{b.type='button';b.onclick=()=>{selected=+b.dataset.team;updateUI()}});$('#join').onsubmit=e=>{e.preventDefault();send({type:'join',name:$('#name').value,team:selected})};$('#practice').onclick=startPractice}
- else{menu.innerHTML=title()+'<div class="panel"><small style="color:'+colors[S.me.team]+'">'+names[S.me.team]+' TEAM · '+esc(S.me.name)+'</small><h2>'+(S.phase==='finished'&&S.active===S.me.team?'ROUND COMPLETE':'STANDBY / 대기 중')+'</h2><p>'+(S.phase==='finished'&&S.active===S.me.team?fmt(S.records[S.me.team]?.seconds):'운영자가 팀을 시작할 때까지 기다려 주세요.')+'</p><button id="practice" class="primary">TRAINING / 연습</button></div>'+ranks();$('#practice').onclick=startPractice}
+ else{menu.innerHTML=title()+'<div class="panel"><small style="color:'+colors[S.me.team]+'">'+names[S.me.team]+' TEAM · '+esc(S.me.name)+'</small><h2>'+(S.records[S.me.team]?'ROUND COMPLETE':'STANDBY / 대기 중')+'</h2><p>'+(S.records[S.me.team]?fmt(S.records[S.me.team]?.seconds):'운영자가 팀을 시작할 때까지 기다려 주세요.')+'</p><button id="practice" class="primary">TRAINING / 연습</button></div>'+ranks();$('#practice').onclick=startPractice;if(!S.records[S.me.team]&&!(S.phase==='running'&&S.active===S.me.team)){let btn=document.createElement('button');btn.textContent='LEAVE TEAM / 팀 변경';btn.onclick=()=>{if(confirm('현재 팀에서 나가시겠습니까?'))send({type:'leave'})};$('#practice').after(btn)}}
  }
  op.classList.toggle('hidden',!(role==='admin'&&authed));
  if(role==='admin'&&authed){let k=JSON.stringify([S.phase,S.active,S.teams,S.records]);if(op.dataset.key!==k){op.dataset.key=k;op.innerHTML='<small>OPERATOR / 팀 관리</small><div class="line" style="margin:10px 0"><button data-cmd="stop">END / DNF</button><button data-cmd="lobby">LOBBY</button><button data-cmd="reset">RESET</button></div>'+S.teams.map((t,i)=>'<div class="team" style="--c:'+colors[i]+'"><b>'+t.name+' · '+t.count+'/7 · '+(t.map==null?'':('MAP '+(t.map+1)))+'</b><small>'+t.members.map(p=>esc(p.name)+(p.cpu?' [CPU]':p.online?'':' [OFF]')).join(' · ')+'</small><div class="line"><button data-cmd="cpu" data-i="'+i+'" '+(t.count>=7||S.phase==='running'?'disabled':'')+'>CPU +</button><button data-cmd="start" data-i="'+i+'" '+(t.count!==7||S.phase==='running'||S.records[i]?'disabled':'')+'>START</button></div></div>').join('')+ranks();op.querySelectorAll('[data-cmd]').forEach(b=>b.onclick=()=>{if(b.dataset.cmd==='reset'&&!confirm('모든 참가자와 기록을 초기화합니까?'))return;send({type:b.dataset.cmd,team:+b.dataset.i})})}}
 }
 $('#fs').onclick=()=>{if(document.fullscreenElement)document.exitFullscreen?.();else document.documentElement.requestFullscreen?.().catch(()=>{})};
-$('#back').onclick=()=>{practice=null;cam=null;uiKey='';updateUI()};$('#audio').onclick=()=>{muted=!muted;$('#audio').textContent=muted?'SOUND OFF':'SOUND ON';if(audioCtx){if(muted)audioCtx.suspend();else audioCtx.resume()}else if(!muted)initAudio()};
+$('#back').onclick=()=>{practice=null;cam=null;uiKey='';clearEffects();release();updateUI()};$('#audio').onclick=()=>{muted=!muted;$('#audio').textContent=muted?'SOUND OFF':'SOUND ON';if(audioCtx){if(muted)audioCtx.suspend();else audioCtx.resume()}else if(!muted)initAudio()};
 function initAudio(){if(audioCtx||muted)return;try{audioCtx=new (window.AudioContext||window.webkitAudioContext)();let a=audioCtx.createOscillator(),g=audioCtx.createGain(),f=audioCtx.createBiquadFilter();a.type='sawtooth';a.frequency.value=44;f.type='lowpass';f.frequency.value=68;g.gain.value=.025;a.connect(f).connect(g).connect(audioCtx.destination);a.start();ambient=a}catch(e){}}
 document.addEventListener('pointerdown',()=>{initAudio();if(!muted)audioCtx?.resume()},{once:true});
 let chaseBus=null,chaseLow=null,chaseHigh=null,chaseBeat=0,chaseLevel=0,chaseMode=0;
@@ -216,7 +227,7 @@ addEventListener('keydown',e=>{keys[e.key]=true;if(e.key.startsWith('Arrow'))e.p
 let lastGrowl=0;let pointer=null;function stickMove(e){let r=stick.getBoundingClientRect(),x=e.clientX-r.left-r.width/2,y=e.clientY-r.top-r.height/2,d=Math.max(1,Math.hypot(x,y)/43);dx=x/d/43;dy=y/d/43;knob.style.transform='translate('+dx*43+'px,'+dy*43+'px)'}
 stick.onpointerdown=e=>{pointer=e.pointerId;stick.setPointerCapture(pointer);stickMove(e)};stick.onpointermove=e=>{if(pointer===e.pointerId)stickMove(e)};function release(){pointer=null;dx=dy=0;knob.style.transform=''}stick.onpointerup=stick.onpointercancel=stick.onlostpointercapture=release;
 setInterval(()=>{let [x,y]=input();if(!practice&&S.me&&S.phase==='running'&&S.me.team===S.active)send({type:'move',x,y})},50);
-async function startPractice(){try{let world=await fetch('/practice').then(r=>r.json()),[x,y]=world.starts[0];practice={world,me:{x,y,angle:0,light:0,boost:0,shield:0,deaths:0,dead:0,immune:0},mobs:[],start:performance.now(),spawn:0};cam=null;updateUI()}catch(e){notice.textContent='Practice unavailable'}}
+async function startPractice(){try{let world=await fetch('/practice',{cache:'no-store'}).then(r=>r.json());if(S.phase==='running'&&S.me?.team===S.active)return;clearEffects();release();let [x,y]=world.starts[0];practice={world,me:{x,y,angle:0,light:0,boost:0,shield:0,deaths:0,dead:0,immune:0},mobs:[],start:performance.now(),spawn:0};cam=null;updateUI()}catch(e){notice.textContent='Practice unavailable'}}
 function valid(g,x,y){return [-.19,.19].every(a=>[-.19,.19].every(b=>g[Math.floor(y+b)]?.[Math.floor(x+a)]===0))}
 function practiceStep(dt){let p=practice.me,w=practice.world;if(p.dead>0){p.dead=Math.max(0,p.dead-dt);if(p.dead===0){[p.x,p.y]=w.starts[0];p.immune=3;scare('respawn')}return}p.immune=Math.max(0,(p.immune||0)-dt);let [x,y]=input(),d=Math.max(1,Math.hypot(x,y)),speed=3*(p.boost>0?1.45:1);if(valid(w.grid,p.x+x/d*speed*dt,p.y))p.x+=x/d*speed*dt;if(valid(w.grid,p.x,p.y+y/d*speed*dt))p.y+=y/d*speed*dt;if(x||y)p.angle=Math.atan2(y,x);for(let k of ['boost','light','shield'])p[k]=Math.max(0,p[k]-dt);for(let i=w.items.length-1;i>=0;i--){let it=w.items[i];if(Math.hypot(p.x-it.x,p.y-it.y)<.45){w.items.splice(i,1);if(it.kind<3){p[['light','boost','shield'][it.kind]]=[15,10,20][it.kind];scare(['light','speed','armor'][it.kind])}else scare(it.kind===5?'hands':it.kind===3?(Math.random()<.5?'hands':'prank'):'prank')}}if(Math.hypot(p.x-w.exit[0],p.y-w.exit[1])<.45){notice.textContent='TRAINING COMPLETE · '+fmt((performance.now()-practice.start)/1000);practice=null;uiKey='';updateUI();return}
  practice.spawn+=dt;if(practice.spawn>8&&practice.mobs.length===0){let cells=[];w.grid.forEach((row,j)=>row.forEach((v,i)=>{if(!v&&Math.hypot(p.x-i-.5,p.y-j-.5)>4&&Math.hypot(p.x-i-.5,p.y-j-.5)<8)cells.push([i+.5,j+.5])}));if(cells.length){let [x,y]=cells[Math.floor(Math.random()*cells.length)];practice.mobs.push({x,y,angle:0,chase:0,speed:1.55,trail:[],mark:0})}}
@@ -350,10 +361,10 @@ function drawFloor(w,t,c){
 function floorMap(w,t){let k=w.theme+':'+t;if(mapKey!==k){let c=document.createElement('canvas');c.width=c.height=Math.ceil(w.grid.length*t+2);mapCache=c;mapKey=k;drawFloor(w,t,c.getContext('2d'))}ctx.save();ctx.imageSmoothingEnabled=false;ctx.drawImage(mapCache,0,0);ctx.restore()}
 function visibility(g,p,a,max){let x=p.x,y=p.y,dx=Math.cos(a),dy=Math.sin(a);for(let d=.035;d<max;d+=.055){let xx=x+dx*d,yy=y+dy*d;if(g[Math.floor(yy)]?.[Math.floor(xx)]!==0){let wx=Math.floor(xx),wy=Math.floor(yy),end=d;for(let q=d+.025;q<Math.min(max,d+.34);q+=.025){if(Math.floor(x+dx*q)!==wx||Math.floor(y+dy*q)!==wy)break;end=q}return end}}return max}
 function polyLight(g,p,t){let radius=p.light>0?9.2:5.3;ctx.beginPath();for(let i=0;i<=240;i++){let a=i*Math.PI*2/240,rel=Math.atan2(Math.sin(a-p.angle),Math.cos(a-p.angle)),range=Math.abs(rel)<.72?radius:(p.light>0?4.8:1.9),d=visibility(g,p,a,range);let x=(p.x+Math.cos(a)*d)*t,y=(p.y+Math.sin(a)*d)*t;i?ctx.lineTo(x,y):ctx.moveTo(x,y)}ctx.closePath();ctx.clip()}
-function objects(w,t,mobs,players,me){let [x,y]=w.exit;ctx.fillStyle='#13382b';ctx.fillRect((x-.38)*t,(y-.38)*t,t*.76,t*.76);ctx.strokeStyle='#72b9a2';ctx.lineWidth=2;ctx.strokeRect((x-.38)*t,(y-.38)*t,t*.76,t*.76);ctx.fillStyle='#c2ead1';ctx.font='bold '+Math.max(9,t*.17)+'px monospace';ctx.textAlign='center';ctx.fillText('EXIT',x*t,y*t+3);for(let it of w.items){let a=it.x*t,b=it.y*t,c='#ffdf55',r=t*.15;let gl=ctx.createRadialGradient(a,b,1,a,b,r*3);gl.addColorStop(0,c+'aa');gl.addColorStop(1,c+'00');ctx.fillStyle=gl;ctx.fillRect(a-r*3,b-r*3,r*6,r*6);ctx.fillStyle='#182421';ctx.strokeStyle=c;ctx.lineWidth=1.2;ctx.beginPath();ctx.moveTo(a,b-r);ctx.lineTo(a+r,b);ctx.lineTo(a,b+r);ctx.lineTo(a-r,b);ctx.closePath();ctx.fill();ctx.stroke();ctx.fillStyle=c;ctx.font='bold '+Math.max(8,t*.18)+'px monospace';ctx.fillText('?',a,b+t*.06)}for(let m of mobs){for(let j=0;j<(m.trail||[]).length;j++){let [bx,by]=m.trail[j],age=(j+1)/m.trail.length,xx=bx*t,yy=by*t,r=t*(.045+.035*Math.sin(j*2.7)**2);ctx.save();ctx.globalAlpha=.18+age*.54;let stain=ctx.createRadialGradient(xx,yy,0,xx,yy,r*2.7);stain.addColorStop(0,'#6b1717');stain.addColorStop(.5,'#3c1010');stain.addColorStop(1,'#23060700');ellipse(xx,yy,r*2.7,r*1.6,stain);if(j%2===0){ellipse(xx+t*.085,yy-t*.045,r*.47,r*.7,'#681b17');ellipse(xx-t*.06,yy+t*.09,r*.35,r*.45,'#4e1111')}ctx.restore()}human(m,t,1,true)}for(let p of players){human(p,t,1);ctx.fillStyle='#e0e3ce';ctx.font='11px sans-serif';ctx.fillText(p.name,p.x*t,p.y*t-t*.38)}if(me&&!me.dead)human(me,t,(Math.hypot(...input())>.1?1:0))}
+function objects(w,t,mobs,players,me){let [x,y]=w.exit;ctx.fillStyle='#13382b';ctx.fillRect((x-.38)*t,(y-.38)*t,t*.76,t*.76);ctx.strokeStyle='#72b9a2';ctx.lineWidth=2;ctx.strokeRect((x-.38)*t,(y-.38)*t,t*.76,t*.76);ctx.fillStyle='#c2ead1';ctx.font='bold '+Math.max(9,t*.17)+'px monospace';ctx.textAlign='center';ctx.fillText('EXIT',x*t,y*t+3);for(let it of w.items){let a=it.x*t,b=it.y*t,c='#ffdf55',r=t*.15;let gl=ctx.createRadialGradient(a,b,1,a,b,r*3);gl.addColorStop(0,c+'aa');gl.addColorStop(1,c+'00');ctx.fillStyle=gl;ctx.fillRect(a-r*3,b-r*3,r*6,r*6);ctx.fillStyle='#182421';ctx.strokeStyle=c;ctx.lineWidth=1.2;ctx.beginPath();ctx.moveTo(a,b-r);ctx.lineTo(a+r,b);ctx.lineTo(a,b+r);ctx.lineTo(a-r,b);ctx.closePath();ctx.fill();ctx.stroke();ctx.fillStyle=c;ctx.font='bold '+Math.max(8,t*.18)+'px monospace';ctx.fillText('?',a,b+t*.06)}for(let m of mobs){for(let j=0;j<(m.trail||[]).length;j++){let [bx,by]=m.trail[j],age=(j+1)/m.trail.length,xx=bx*t,yy=by*t,r=t*(.045+.035*Math.sin(j*2.7)**2);ctx.save();ctx.globalAlpha=.18+age*.54;let stain=ctx.createRadialGradient(xx,yy,0,xx,yy,r*2.7);stain.addColorStop(0,'#6b1717');stain.addColorStop(.5,'#3c1010');stain.addColorStop(1,'#23060700');ellipse(xx,yy,r*2.7,r*1.6,stain);if(j%2===0){ellipse(xx+t*.085,yy-t*.045,r*.47,r*.7,'#681b17');ellipse(xx-t*.06,yy+t*.09,r*.35,r*.45,'#4e1111')}ctx.restore()}human(m,t,1,true)}for(let p of players){if(!p.dead_until)human(p,t,1);ctx.fillStyle=p.dead_until?'#ad5750':'#e0e3ce';ctx.font='11px sans-serif';ctx.fillText(p.name+(p.dead_until?' [DEAD]':''),p.x*t,p.y*t-t*.38)}if(me&&!me.dead)human(me,t,(Math.hypot(...input())>.1?1:0))}
 function vignette(){let g=ctx.createRadialGradient(W*.5,H*.48,Math.min(W,H)*.18,W*.5,H*.5,Math.max(W,H)*.65);g.addColorStop(0,'#0000');g.addColorStop(1,'#000e');ctx.fillStyle=g;ctx.fillRect(0,0,W,H)}
 function backdrop(){ctx.fillStyle='#080d0d';ctx.fillRect(0,0,W,H);let g=ctx.createRadialGradient(W*.5,H*.38,10,W*.5,H*.4,W*.75);g.addColorStop(0,'#39403b');g.addColorStop(.48,'#1a2523');g.addColorStop(1,'#030607');ctx.fillStyle=g;ctx.fillRect(0,0,W,H);let vanX=W*.5,vanY=H*.35;for(let k=0;k<10;k++){let z=1-k*.095,a=W*.5*z,b=H*.65*z;ctx.strokeStyle='rgba(90,103,93,'+(.25*z)+')';ctx.lineWidth=8*z;ctx.strokeRect(vanX-a,vanY-b*.7,a*2,b*1.7);ctx.fillStyle='#02060544';ctx.fillRect(vanX-a,vanY-b*.7,a*.13,b*1.7);ctx.fillRect(vanX+a*.87,vanY-b*.7,a*.13,b*1.7)}ctx.strokeStyle='#82938420';ctx.lineWidth=1;for(let i=-10;i<=10;i++){ctx.beginPath();ctx.moveTo(vanX,vanY);ctx.lineTo(vanX+i*W*.23,H);ctx.stroke()}for(let i=0;i<7;i++){let y=vanY+Math.pow(i/6,2)*(H-vanY);ctx.beginPath();ctx.moveTo(0,y);ctx.lineTo(W,y);ctx.stroke()}let f=ctx.createRadialGradient(vanX,vanY+H*.1,0,vanX,vanY+H*.1,H*.35);f.addColorStop(0,'#b0b8a122');f.addColorStop(1,'#0000');ctx.fillStyle=f;ctx.fillRect(0,0,W,H);vignette()}
-function frame(now){let dt=Math.min(.05,(now-last)/1000);last=now;if(practice)practiceStep(dt);let me=practice?.me||(role==='player'&&S.me?.team===S.active?S.me:null),w=practice?.world||S.world,playing=!!practice||S.phase==='running';let spec=role!=='player'&&playing&&w;ctx.clearRect(0,0,W,H);ctx.fillStyle='#020404';ctx.fillRect(0,0,W,H);
+function frame(now){let dt=Math.min(.05,(now-last)/1000);last=now;if(practice){practiceStep(dt);if(practice)updateUI()}let me=practice?.me||(role==='player'&&S.me?.team===S.active?S.me:null),w=practice?.world||S.world,playing=!!practice||S.phase==='running';let spec=role!=='player'&&playing&&w;ctx.clearRect(0,0,W,H);ctx.fillStyle='#020404';ctx.fillRect(0,0,W,H);
  if(w&&playing&&(me||spec)){let t=spec?Math.min((W-(role!=='player'&&W>700?350:20))/w.grid.length,(H-90)/w.grid.length):Math.min(72,Math.max(42,Math.min(W,H)/8.5))*(me?.light>0?.67:1);let cx=spec?(W-(role!=='player'&&W>700?350:0)-t*w.grid.length)/2:W/2-me.x*t,cy=spec?(H-t*w.grid.length)/2+20:H/2-me.y*t;
  if(me){if(!cam||cam.t!==t||lastWorld!==w.theme||Math.hypot(cam.x-cx,cam.y-cy)>t*4)cam={x:cx,y:cy,t};else{cam.x+=(cx-cam.x)*Math.min(1,dt*15);cam.y+=(cy-cam.y)*Math.min(1,dt*15)}cx=cam.x;cy=cam.y;lastWorld=w.theme}
  ctx.save();ctx.translate(cx,cy);if(me){polyLight(w.grid,me,t)}floorMap(w,t);objects(w,t,practice?.mobs||S.mobs||[],spec?S.players||[]:[],null);if(me){let x=me.x*t,y=me.y*t,g=ctx.createRadialGradient(x,y,t*.4,x,y,t*(me.light>0?9.2:5.3));g.addColorStop(0,environment(w.theme).light+'25');g.addColorStop(.45,'#0001');g.addColorStop(1,'#000d');ctx.fillStyle=g;ctx.fillRect(x-t*12,y-t*12,t*24,t*24);for(let i=0;i<5;i++){let a=now*.00013+i*1.7,xx=x+Math.cos(a)*t*(2+i*.6),yy=y+Math.sin(a*.8)*t*2.4,r=t*(1.1+i*.12);let fog=ctx.createRadialGradient(xx,yy,0,xx,yy,r);fog.addColorStop(0,environment(w.theme).fog+'14');fog.addColorStop(1,environment(w.theme).fog+'00');ctx.fillStyle=fog;ctx.fillRect(xx-r,yy-r,r*2,r*2)}}ctx.restore();if(me){ctx.save();ctx.translate(cx,cy);if(!me.dead)human(me,t,(Math.hypot(...input())>.1?1:0));ctx.restore();vignette();let enemies=practice?.mobs||S.mobs||[];let nearest=enemies.reduce((best,m)=>Math.hypot(m.x-me.x,m.y-me.y)<(best?Math.hypot(best.x-me.x,best.y-me.y):Infinity)?m:best,null);chaseMusic(nearest?Math.hypot(nearest.x-me.x,nearest.y-me.y):Infinity,!!me.dead);if(nearest&&!me.dead){let dist=Math.hypot(nearest.x-me.x,nearest.y-me.y),panic=Math.max(0,Math.min(1,((nearest.speed||1.55)-1.55)/2.6));if(dist<8&&now-lastGrowl>Math.max(720,2200+dist*55-panic*1450)){monsterVoice(Math.max(.12,1-dist/8),panic);lastGrowl=now}}let [x,y]=input();if(!me.dead&&Math.hypot(x,y)>.15&&now-lastFoot>320){sound('foot');lastFoot=now}}if(spec){chaseMusic(Infinity);ctx.fillStyle='#b1b7a8';ctx.font='16px monospace';ctx.textAlign='left';ctx.fillText(w.theme+' · '+environment(w.theme).label+' / '+names[S.active],18,72)}
@@ -363,7 +374,7 @@ connect();updateUI();requestAnimationFrame(frame);
 </script></body></html>"""
 
 async def index(req):return web.Response(text=HTML,content_type='text/html',headers={'Cache-Control':'no-store, max-age=0'})
-async def health(req):return web.json_response({'ok':True,'version':'2.5.0','maps':5,'capacity':70})
+async def health(req):return web.json_response({'ok':True,'version':'2.6.0','maps':5,'capacity':70})
 async def qr(req):
     url=os.getenv('PUBLIC_URL') or ('https://'+req.host if req.headers.get('X-Forwarded-Proto')=='https' else ('http://'+req.host))
     im=qrcode.make(url);b=io.BytesIO();im.save(b,format='PNG');return web.Response(body=b.getvalue(),content_type='image/png')
@@ -377,6 +388,7 @@ async def ws(req):
             try:
                 m=json.loads(msg.data);kind=m.get('type')
                 if kind=='hello':
+                    if role is not None:raise ValueError('Already authenticated')
                     r=m.get('role','player')
                     if r=='admin' and (not os.getenv('MAZE_PIN') or not secrets.compare_digest(str(m.get('pin','')),os.getenv('MAZE_PIN'))):
                         await sock.send_json({'type':'error','message':'Invalid operator PIN','auth':True});continue
@@ -389,13 +401,17 @@ async def ws(req):
                     name=str(m.get('name','')).strip();t=int(m.get('team',-1))
                     if not name or not 0<=t<10:raise ValueError('Invalid name or team')
                     pid=a.new(name,t);a.players[pid]['online']=True;a.sockets[sock]=(role,pid);await sock.send_json({'type':'joined','token':pid})
+                elif role=='player' and kind=='leave' and pid in a.players:
+                    p=a.players[pid];a.remove(p['team'],p['slot']);pid=None;a.sockets[sock]=(role,None);await sock.send_json({'type':'left'})
                 elif role=='player' and kind=='move' and pid in a.players:
                     p=a.players[pid];x=float(m.get('x',0));y=float(m.get('y',0))
                     if math.isfinite(x) and math.isfinite(y):p.update(dx=max(-1,min(1,x)),dy=max(-1,min(1,y)),last=time.monotonic())
                 elif role=='admin':
                     t=int(m.get('team',-1)) if m.get('team') is not None else -1
-                    if kind in ('cpu','start') and not 0<=t<10:raise ValueError('Invalid team')
+                    if kind in ('cpu','fill','remove','start') and not 0<=t<10:raise ValueError('Invalid team')
                     if kind=='cpu':a.new('CPU '+str(a.counts(t)+1),t,True)
+                    elif kind=='fill':a.fill(t)
+                    elif kind=='remove':a.remove(t,int(m.get('slot',-1)))
                     elif kind=='start':a.begin(t)
                     elif kind=='stop':a.finish()
                     elif kind=='lobby':a.lobby()
@@ -412,7 +428,11 @@ async def loop(app):
         if n%2==0:
             async def push(sock,role,pid):
                 try:await asyncio.wait_for(sock.send_json({'type':'state','data':a.snapshot(role,pid)}),.3)
-                except Exception:a.sockets.pop(sock,None)
+                except Exception:
+                    a.sockets.pop(sock,None)
+                    if pid in a.players and not any(v[1]==pid for v in a.sockets.values()):a.players[pid].update(online=False,dx=0,dy=0)
+                    try:await sock.close()
+                    except Exception:pass
             await asyncio.gather(*(push(s,r,p) for s,(r,p) in list(a.sockets.items())))
 async def lifecycle(app):
     task=asyncio.create_task(loop(app));yield;task.cancel()
