@@ -1,0 +1,89 @@
+name: Browser smoke test
+on:
+  push:
+    branches: [main]
+    paths: ['app.py', 'requirements.txt', '.github/workflows/browser.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  chromium:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -r requirements.txt playwright
+      - run: python -m playwright install --with-deps chromium
+      - run: python app.py --test
+      - name: Exercise participant, operator and projector in Chromium
+        env:
+          MAZE_PIN: local-test-pin
+          PORT: '10000'
+        run: |
+          python app.py > server.log 2>&1 &
+          python - <<'PY'
+          import time, urllib.request
+          from playwright.sync_api import sync_playwright
+          for i in range(50):
+              try:
+                  urllib.request.urlopen('http://127.0.0.1:10000/health',timeout=1)
+                  break
+              except Exception: time.sleep(.2)
+          with sync_playwright() as p:
+              browser=p.chromium.launch()
+              errors=[]
+              def page(role='', mobile=False):
+                  ctx=browser.new_context(viewport={'width':390,'height':844} if mobile else {'width':1440,'height':900},is_mobile=mobile,has_touch=mobile)
+                  pg=ctx.new_page()
+                  pg.on('pageerror',lambda err:errors.append(str(err)))
+                  pg.goto('http://127.0.0.1:10000/'+('?role='+role if role else ''))
+                  return pg
+              player=page(mobile=True)
+              player.locator('#name').fill('Browser Player')
+              player.locator('#join button.primary').click()
+              player.get_by_text('STANDBY / 대기 중').wait_for()
+              player.locator('#practice').click()
+              player.locator('#stick').wait_for()
+              player.keyboard.down('ArrowRight')
+              player.wait_for_timeout(400)
+              player.keyboard.up('ArrowRight')
+              player.screenshot(path='practice.png')
+              admin=page('admin')
+              admin.locator('#pin').fill('local-test-pin')
+              admin.get_by_role('button',name='UNLOCK').click()
+              admin.locator('#operator').wait_for()
+              red=admin.locator('#operator .team').first
+              for n in range(1,7):
+                  red.get_by_text('RED · '+str(n)+'/7',exact=False).wait_for()
+                  red.get_by_role('button',name='CPU +').click()
+              red.get_by_text('RED · 7/7',exact=False).wait_for()
+              screen=page('screen')
+              screen.locator('#qr').wait_for()
+              assert screen.locator('#qr').evaluate('(e)=>e.complete && e.naturalWidth>0')
+              screen.screenshot(path='lobby.png')
+              red.get_by_role('button',name='START').click()
+              screen.locator('#liveRank').wait_for()
+              player.locator('#stick').wait_for()
+              player.wait_for_timeout(700)
+              player.screenshot(path='player.png')
+              admin.screenshot(path='operator.png')
+              screen.screenshot(path='projector.png')
+              admin.get_by_role('button',name='END / DNF').click()
+              player.get_by_text('ROUND COMPLETE').wait_for()
+              screen.get_by_text('RED · DNF',exact=False).wait_for()
+              admin.get_by_role('button',name='LOBBY',exact=True).click()
+              player.get_by_text('STANDBY / 대기 중').wait_for()
+              assert not errors,errors
+              browser.close()
+          print('PASS: Chromium mobile join, training, operator login, CPU fill, projector QR, round start and DNF, lobby return; no JavaScript exceptions')
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: game-screenshots
+          path: |
+            *.png
+            server.log
