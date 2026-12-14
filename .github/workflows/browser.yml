@@ -42,11 +42,32 @@ jobs:
                   pg.goto('http://127.0.0.1:10000/'+('?role='+role if role else ''))
                   return pg
               player=page(mobile=True)
+              themes=['WARD 09','SUBLEVEL 4','ASHEN HOTEL','THE MORGUE','BLACKSITE']
+              import hashlib
+              images=set()
+              for i,theme in enumerate(themes):
+                  player.locator('#practiceMap').select_option(str(i))
+                  with player.expect_response(lambda r: '/practice?map='+str(i) in r.url and r.status==200) as response:
+                      player.locator('#practice').click()
+                  assert response.value.json()['theme']==theme
+                  player.locator('#stick').wait_for()
+                  player.locator('#hud').get_by_text(theme,exact=False).wait_for()
+                  player.locator('#callBtn').wait_for()
+                  player.wait_for_timeout(250)
+                  image=player.locator('#view').screenshot(path='practice-map-'+str(i+1)+'.png')
+                  images.add(hashlib.sha256(image).hexdigest())
+                  player.locator('#back').click()
+                  player.locator('#practiceMap').wait_for()
+              assert len(images)==5
               player.locator('#name').fill('Browser Player')
               player.locator('#join button.primary').click()
               player.get_by_text('STANDBY / 대기 중').wait_for()
+              player.locator('#practiceMap').select_option('2')
               player.locator('#practice').click()
               player.locator('#stick').wait_for()
+              player.locator('#hud').get_by_text('ASHEN HOTEL',exact=False).wait_for()
+              player.locator('#callBtn').click()
+              assert player.locator('#callBtn').is_disabled()
               player.keyboard.down('ArrowRight')
               player.wait_for_timeout(400)
               player.keyboard.up('ArrowRight')
