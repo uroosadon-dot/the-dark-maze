@@ -905,7 +905,7 @@ function oniArt(c,phase){
  else {c.fillStyle='#353d87';c.beginPath();c.ellipse(0,-13,35,43,0,0,Math.PI*2);c.fill();c.fillStyle='#080819';c.beginPath();c.ellipse(0,5,25,27,0,0,Math.PI*2);c.fill();c.fillRect(-24,-27,15,11);c.fillRect(9,-27,15,11);c.fillStyle='#e9e9eb';for(let i=-4;i<=4;i++){c.beginPath();c.moveTo(i*5-2,-9);c.lineTo(i*5+2,-9);c.lineTo(i*5,0);c.fill();c.beginPath();c.moveTo(i*5-2,23);c.lineTo(i*5+2,23);c.lineTo(i*5,14);c.fill()}}
  c.restore()
 }
-function raidNow(now){let a=S.raid;if(!a)return null;let age=Math.max(0,(now-snapshotAt)/1000),warning=Math.max(0,a.warning-age),travel=Math.max(0,age-a.warning),progress=a.warning>0?-1.5+travel*a.speed:a.progress+age*a.speed;return {...a,warning,progress:Math.min(32.5,progress)}}
+function raidNow(now){let a=S.raid;if(!a)return null;let age=Math.max(0,(now-snapshotAt)/1000),warning=Math.max(0,a.warning-age),travel=Math.max(0,age-a.warning),progress=a.warning>0?-1.5+travel*a.speed:a.progress+age*a.speed;return progress>=32.5?null:{...a,warning,progress:Math.min(32.5,progress)}}
 function drawRaidBand(a,n,t,cx,cy,alpha){
  let h=['left','right'].includes(a.direction),v=a.lane,half=a.half_width,xx=h?cx:cx+(v-half)*t,yy=h?cy+(v-half)*t:cy,ww=h?n*t:2*half*t,hh=h?2*half*t:n*t;
  ctx.save();ctx.fillStyle='rgba(240,37,42,'+alpha+')';ctx.fillRect(xx,yy,ww,hh);ctx.strokeStyle='#ff6458';ctx.lineWidth=2;ctx.setLineDash([8,5]);ctx.strokeRect(xx,yy,ww,hh);ctx.setLineDash([]);ctx.font='bold '+Math.max(12,t*.45)+'px monospace';ctx.textAlign='center';ctx.textBaseline='middle';ctx.fillStyle='#ffb8a5';let arrow={right:'→',left:'←',up:'↑',down:'↓'}[a.direction];for(let k=1;k<n;k+=2){let x=h?cx+(k+.5)*t:cx+v*t,y=h?cy+v*t:cy+(k+.5)*t;ctx.fillText(arrow,x,y)}ctx.restore()
@@ -1117,6 +1117,20 @@ async def test():
             except ValueError:pass
         assert ar.relocations==2 and 'round_id' not in ar.snapshot('player',pid) and 'round_id' not in ar.snapshot('screen')
     print('PASS: administrator relocation in all five maps, wall and invalid target rejection, stale round and private control state')
+    for mi in range(5):
+        for direction in ('right','left','down','up'):
+            r=Arena();r.assignment[0]=mi;pid=r.new('Target',0);sid=r.new('Protected',0);safeid=r.new('Safe',0);otherid=r.new('Waiting',1);r.fill(0);r.begin(0,countdown=0)
+            t=r.players[pid];shielded=r.players[sid];safe=r.players[safeid];h=direction in ('right','left')
+            t.update(x=10.5,y=10.5,immune=0);shielded.update(x=11.5 if h else 10.5,y=10.5 if h else 11.5,immune=0,shield=time.monotonic()+20);safe.update(x=10.5 if h else 13.5,y=13.5 if h else 10.5,immune=0)
+            original=clone(r.world['grid']);r.launch_raid(r.round_id,direction,10);a=r.raid;assert r.raid_snapshot(time.monotonic())['warning']>2.9 and 'raid' not in r.snapshot('player',otherid)
+            assert r.snapshot('player',pid)['raid']['direction']==direction and r.snapshot('screen')['raid']['id']==a['id']
+            try:r.launch_raid(r.round_id,direction,10);raise AssertionError('Duplicate raid allowed')
+            except ValueError:pass
+            r.step_raid(a['start']-.01,[t,shielded,safe]);assert not t['dead_until']
+            r.step_raid(a['start']+2,[t,shielded,safe]);assert t['deaths']==1 and t['event']['kind']=='caught_oni' and not shielded['dead_until'] and shielded['shield']==0 and not safe['dead_until'] and r.raid is None
+            assert r.world['grid']==original
+            r.launch_raid(r.round_id,direction,10);r.finish();assert r.raid is None
+    print('PASS: ONI raid in all five maps and four directions, 3-second warning, shield, swept hit, safe lane, original walls and round cleanup')
     print('PASS: teammate-only directional calls, 20-second cooldown, 3-second expiry, dead player restriction and round reset')
     for i,kind in enumerate(ENEMY_TYPES):
         wave=Arena();wave.assignment[0]=i;wave.fill(0);wave.begin(0,countdown=0);wave.next_mob=0;wave.step(.05)
@@ -1164,6 +1178,10 @@ async def test():
         await clients[0].send_json({'type':'relocate','round_id':arena.round_id,'entity':'player','id':rp['slot'],'x':rc[0],'y':rc[1]});await asyncio.sleep(.12);assert arena.relocations==before
         await admin.send_json({'type':'relocate','round_id':arena.round_id,'entity':'player','id':rp['slot'],'x':rc[0],'y':rc[1]});await asyncio.sleep(.12);assert arena.relocations==before+1 and math.hypot(rp['x']-rc[0],rp['y']-rc[1])<.5
         print('PASS: administrator-only relocation over WebSocket')
+        await clients[0].send_json({'type':'raid','round_id':arena.round_id,'direction':'right','lane':10});await asyncio.sleep(.12);assert arena.raid is None
+        await admin.send_json({'type':'raid','round_id':arena.round_id,'direction':'right','lane':10});await asyncio.sleep(.12);assert arena.raid and arena.snapshot('screen')['raid']['warning']>2
+        arena.raid=None
+        print('PASS: administrator-only ONI attack command over WebSocket')
         await admin.send_json({'type':'lights','on':True});await asyncio.sleep(.12);assert arena.lights_on and arena.snapshot('player',pid)['me']['lights_on'] and not arena.snapshot('player',list(arena.players)[7])['me']['lights_on']
         await clients[0].send_json({'type':'lights','on':False});await asyncio.sleep(.12);assert arena.lights_on
         await admin.send_json({'type':'lights','on':False});await asyncio.sleep(.12);assert not arena.snapshot('player',pid)['me']['lights_on']
