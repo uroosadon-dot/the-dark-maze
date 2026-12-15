@@ -157,9 +157,19 @@ jobs:
               admin.locator('[data-follow="0"]').click()
               screen.locator('#observerName').get_by_text('CAMERA · Browser Player',exact=True).wait_for()
               screen.screenshot(path='broadcast-follow.png')
-              admin.locator('[data-broadcast="overview"]').click()
-              screen.locator('#observerName').get_by_text('CAMERA · OVERVIEW',exact=True).wait_for()
-              screen.screenshot(path='broadcast-overview.png')
+              assert admin.locator('[data-broadcast="overview"]').count()==0
+              screen.locator('#observerEffects').get_by_text('NORMAL VISION',exact=True).wait_for()
+              # The projector must keep hidden areas black, while the admin retains the full map.
+              def dark_pixel(page,x,y):
+                  return page.locator('#view').evaluate('(c,p)=>Array.from(c.getContext("2d").getImageData(Math.round(c.width*p[0]),Math.round(c.height*p[1]),1,1).data)',[x,y])
+              assert dark_pixel(screen,.12,.25)==[3,7,7,255]
+              admin.locator('[data-lights="true"]').click()
+              screen.locator('#observerEffects').get_by_text('LIGHTS ON',exact=True).wait_for()
+              player.locator('#hud').get_by_text('LIGHTS ON · 운영자 지원',exact=True).wait_for()
+              screen.screenshot(path='broadcast-assisted-vision.png')
+              admin.locator('[data-lights="false"]').click()
+              screen.locator('#observerEffects').get_by_text('NORMAL VISION',exact=True).wait_for()
+              screen.screenshot(path='broadcast-player-vision.png')
               admin.locator('[data-broadcast="lobby"]').click()
               screen.locator('.registrationTeams').wait_for()
               assert screen.locator('.registrationTeam').count()==10
