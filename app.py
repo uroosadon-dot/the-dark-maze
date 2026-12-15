@@ -25,8 +25,10 @@ PLAYER_VISION_BOOST=5.8
 LIGHT_DURATION=15
 PUSH_RANGE=1.65
 PUSH_COOLDOWN=20
-PUSH_LOCK=.65
-PUSH_DISTANCE=2.0
+PUSH_LOCK=1.0
+PUSH_DISTANCE=4.0
+PUSH_SPEED=10.0
+PUSH_STUN=1.5
 RAID_WARNING=3.0
 RAID_SPEED=18.0
 RAID_HALF_WIDTH=0.9
@@ -132,7 +134,7 @@ class Arena:
         pid=secrets.token_urlsafe(16)
         used={p['slot'] for p in self.players.values() if p['team']==t}
         slot=next(i for i in range(7) if i not in used)
-        self.players[pid]={'name':name[:24],'team':t,'slot':slot,'cpu':cpu,'online':cpu,'x':0,'y':0,'dx':0,'dy':0,'angle':0,'boost':0,'light':0,'shield':0,'overview':0,'blocks':0,'breaking':None,'sprint_until':0,'sprint_ready':0,'threat':False,'push_ready':0,'pushed_until':0,'push_guard':0,'call_ready':0,'immune':0,'dead_until':0,'event':None,'last':0,'deaths':0}
+        self.players[pid]={'name':name[:24],'team':t,'slot':slot,'cpu':cpu,'online':cpu,'x':0,'y':0,'dx':0,'dy':0,'angle':0,'boost':0,'light':0,'shield':0,'overview':0,'blocks':0,'breaking':None,'sprint_until':0,'sprint_ready':0,'threat':False,'push_ready':0,'pushed_until':0,'push_guard':0,'shove_until':0,'knock':None,'call_ready':0,'immune':0,'dead_until':0,'event':None,'last':0,'deaths':0}
         return pid
     def fill(self,t):
         if self.phase=='running' and t==self.active or t in self.records:raise ValueError('Team unavailable')
@@ -148,7 +150,7 @@ class Arena:
         for p in self.players.values():
             if p['team']==t:
                 p.pop('way',None)
-                p.update(x=self.world['starts'][p['slot']][0],y=self.world['starts'][p['slot']][1],dx=0,dy=0,boost=0,light=0,shield=0,overview=0,blocks=0,breaking=None,sprint_until=0,sprint_ready=0,threat=False,push_ready=0,pushed_until=0,push_guard=0,call_ready=0,immune=self.start+3,dead_until=0,event=None,last=0,deaths=0)
+                p.update(x=self.world['starts'][p['slot']][0],y=self.world['starts'][p['slot']][1],dx=0,dy=0,boost=0,light=0,shield=0,overview=0,blocks=0,breaking=None,sprint_until=0,sprint_ready=0,threat=False,push_ready=0,pushed_until=0,push_guard=0,shove_until=0,knock=None,call_ready=0,immune=self.start+3,dead_until=0,event=None,last=0,deaths=0)
     def finish(self,p=None):
         if self.phase!='running':return
         elapsed=round(max(0,time.monotonic()-self.start),3)
@@ -217,7 +219,7 @@ class Arena:
             if q is p or q['team']!=p['team'] or q['dead_until'] or q['push_guard']>now or q['immune']>now or not q['online']:continue
             if not line_of_sight(g,p,q,PUSH_RANGE):continue
             for m in self.mobs:
-                if line_of_sight(g,m,p) and line_of_sight(g,m,q) and math.hypot(m['x']-q['x'],m['y']-q['y'])>.52:
+                if m.get('stunned_until',0)<=now and line_of_sight(g,m,p) and line_of_sight(g,m,q) and math.hypot(m['x']-q['x'],m['y']-q['y'])>.52:
                     options.append((math.hypot(p['x']-q['x'],p['y']-q['y']),math.hypot(m['x']-q['x'],m['y']-q['y']),q,m))
         return sorted(options,key=lambda v:(v[0],v[1],v[2]['slot']))
     def push(self,pid,slot):
@@ -226,16 +228,23 @@ class Arena:
         option=next((v for v in self.push_options(p,now) if v[2]['slot']==slot),None)
         if not option:return False
         _,distance,q,m=option;dx=(m['x']-q['x'])/distance;dy=(m['y']-q['y'])/distance
-        # Sweep in small steps, never move through a wall or past the monster.
-        moved=0;length=min(PUSH_DISTANCE,max(0,distance-.28))
-        while moved<length-1e-6:
-            step=min(.08,length-moved);x=q['x']+dx*step;y=q['y']+dy*step
-            if not self.valid(x,y):break
-            q['x'],q['y']=x,y;moved+=step
-        if moved<.04:return False
-        p['push_ready']=now+PUSH_COOLDOWN;q.update(pushed_until=now+PUSH_LOCK,push_guard=now+4,breaking=None,dx=0,dy=0,last=0)
+        # Validate the shove path without teleporting the victim.
+        length=min(PUSH_DISTANCE,max(0,distance-.28))
+        if length<.04 or not self.valid(q['x']+dx*.04,q['y']+dy*.04):return False
+        p.update(push_ready=now+PUSH_COOLDOWN,shove_until=now+.36,angle=math.atan2(q['y']-p['y'],q['x']-p['x']))
+        q.update(pushed_until=now+PUSH_LOCK,push_guard=now+4,breaking=None,dx=0,dy=0,last=0,sprint_until=0,angle=math.atan2(dy,dx),knock={'dx':dx,'dy':dy,'left':length})
         m.update(forced_slot=q['slot'],forced_until=now+2.5)
         self.event(p,'push_sent');self.event(q,'pushed');return True
+    def advance_knock(self,p,dt):
+        k=p.get('knock')
+        if not k:return
+        left=min(k['left'],PUSH_SPEED*dt)
+        while left>1e-6:
+            step=min(.06,left);x=p['x']+k['dx']*step;y=p['y']+k['dy']*step
+            if not self.valid(x,y):p['knock']=None;return
+            p['x'],p['y']=x,y;k['left']-=step;left-=step
+            if any(math.hypot(p['x']-m['x'],p['y']-m['y'])<.52 and m.get('stunned_until',0)<=time.monotonic() for m in self.mobs):p['knock']=None;return
+        if k['left']<=1e-6:p['knock']=None
     def sprint(self,pid):
         p=self.players.get(pid);now=time.monotonic()
         if not p or self.phase!='running' or now<self.start or p['team']!=self.active or p['cpu'] or not p['online'] or p['dead_until'] or p['breaking'] or p['pushed_until']>now or not p['threat'] or now<p['sprint_ready']:return False
@@ -276,6 +285,8 @@ class Arena:
                 dx,dy=self.next_step(p,(int(ex[0]),int(ex[1])));mag=math.hypot(dx,dy);step=min(1,mag/max(.001,1.8*dt*(1.45 if p['boost']>now else 1)));dx,dy=(dx/mag*step,dy/mag*step) if mag>.025 else (0,0)
             elif now-p['last']>.35:dx=dy=0
             if now<p['pushed_until']:dx=dy=0
+            if now<p.get('shove_until',0):dx=dy=0
+            self.advance_knock(p,dt)
             self.move(p,dx,dy,max((1.8 if p['cpu'] else 3.0)*(1.45 if p['boost']>now else 1),SPRINT_SPEED if p['sprint_until']>now else 0),dt)
             for it in self.world['items'][:]:
                 if math.hypot(p['x']-it['x'],p['y']-it['y'])<.42:
@@ -306,7 +317,7 @@ class Arena:
         assigned={};g=self.world['grid']
         for p in ps:p['threat']=False
         for m in self.mobs:
-            if not living:continue
+            if not living or m.get('stunned_until',0)>now:continue
             cell=(int(m['x']),int(m['y']))
             visible=[p for p in living if not p['dead_until'] and line_of_sight(g,m,p)]
             for p in visible:p['threat']=True
@@ -340,9 +351,12 @@ class Arena:
                 marks=m.setdefault('trail',[]);marks.append([round(m['x'],2),round(m['y'],2)]);del marks[:-20];m['last_mark']=now
             for p in ps:
                 if not p['dead_until'] and math.hypot(p['x']-m['x'],p['y']-m['y'])<.52 and now>p['immune']:
+                    if p['pushed_until']>now:
+                        m.update(stunned_until=now+PUSH_STUN,forced_slot=None,forced_until=0,chase=0,speed=0);p['knock']=None
                     if p['shield']>now:p['shield']=0;p['immune']=now+3;m['chase']=0;m['speed']=chase_speed(0);self.event(p,'shield')
                     else:
-                        p.update(dead_until=now+3,dx=0,dy=0,boost=0,light=0,shield=0,overview=0,breaking=None,sprint_until=0,pushed_until=0,threat=False);p['deaths']+=1;p.pop('way',None);m['chase']=0;m['speed']=chase_speed(0);self.event(p,'caught_'+m.get('kind',ENEMY_TYPES[self.assignment[self.active]]))
+                        p.update(dead_until=now+3,dx=0,dy=0,boost=0,light=0,shield=0,overview=0,breaking=None,sprint_until=0,pushed_until=0,threat=False);p['deaths']+=1;p['knock']=None;p.pop('way',None);m['chase']=0;m['speed']=chase_speed(0);self.event(p,'caught_'+m.get('kind',ENEMY_TYPES[self.assignment[self.active]]))
+                    if m.get('stunned_until',0)>now:break
     def launch_raid(self,round_id,direction,lane):
         now=time.monotonic()
         if self.phase!='running' or now<self.start or round_id!=self.round_id:raise ValueError('경기 중에만 공격할 수 있습니다.')
@@ -368,7 +382,7 @@ class Arena:
                 if p['shield']>now:
                     p['shield']=0;p['immune']=now+3;self.event(p,'shield')
                 else:
-                    p.update(dead_until=now+3,dx=0,dy=0,boost=0,light=0,shield=0,overview=0,breaking=None,sprint_until=0,pushed_until=0,threat=False);p['deaths']+=1;p.pop('way',None);self.event(p,'caught_oni')
+                    p.update(dead_until=now+3,dx=0,dy=0,boost=0,light=0,shield=0,overview=0,breaking=None,sprint_until=0,pushed_until=0,threat=False);p['deaths']+=1;p['knock']=None;p.pop('way',None);self.event(p,'caught_oni')
         a['last']=pos
         if pos>=N+1.5:self.raid=None
     def relocate(self,round_id,kind,ident,x,y):
@@ -380,7 +394,7 @@ class Arena:
         if kind=='player':
             p=next((q for q in self.players.values() if q['team']==self.active and q['slot']==ident),None)
             if not p or p['dead_until']:raise ValueError('부활한 참가자만 이동 가능합니다.')
-            p.update(x=x,y=y,dx=0,dy=0,last=0,breaking=None,pushed_until=0,threat=False)
+            p.update(x=x,y=y,dx=0,dy=0,last=0,breaking=None,pushed_until=0,knock=None,shove_until=0,threat=False)
             p.pop('way',None)
             self.event(p,'relocated')
         else:
@@ -420,17 +434,17 @@ class Arena:
             if role=='admin':out.update(round_id=self.round_id,relocations=self.relocations)
             if self.world:
                 remaining=distances(self.world['grid'],tuple(map(int,self.world['exit'])))
-                out.update(world=self.world,mobs=self.mobs,players=[dict({k:q[k] for k in ('name','slot','x','y','angle','cpu','online','deaths','dead_until','threat')},light=max(0,q['light']-now),sprint=max(0,q['sprint_until']-now),dead=max(0,q['dead_until']-now),moving=math.hypot(q['dx'],q['dy'])>.05 or q['cpu'],distance=remaining.get((int(q['x']),int(q['y'])),999),shield=max(0,q['shield']-now),boost=max(0,q['boost']-now),overview=max(0,q['overview']-now),lights_on=self.lights_on,blocks=q['blocks'],breaking=({'x':q['breaking']['x'],'y':q['breaking']['y'],'remaining':max(0,q['breaking']['until']-now)} if q['breaking'] else None),event=(dict(q['event'],age=max(0,now-q['event'].get('at',now))) if q['event'] else None),calls=[{'id':v['id'],'name':v['name'],'x':v['x'],'y':v['y'],'remaining':round(v['until']-now,2)} for v in self.calls if v['team']==q['team'] and v['slot']!=q['slot'] and v['until']>now],nearby_slots=[v['slot'] for v in self.players.values() if v is not q and v['team']==q['team'] and not v['dead_until'] and v['online'] and line_of_sight(self.world['grid'],q,v,PLAYER_VISION_BOOST if q['light']>now else PLAYER_VISION)]) for q in self.players.values() if q['team']==self.active])
+                out.update(world=self.world,mobs=[dict(m,stun=max(0,m.get('stunned_until',0)-now)) for m in self.mobs],players=[dict({k:q[k] for k in ('name','slot','x','y','angle','cpu','online','deaths','dead_until','threat')},shove=max(0,q.get('shove_until',0)-now),pushed=max(0,q['pushed_until']-now),light=max(0,q['light']-now),sprint=max(0,q['sprint_until']-now),dead=max(0,q['dead_until']-now),moving=math.hypot(q['dx'],q['dy'])>.05 or q['cpu'],distance=remaining.get((int(q['x']),int(q['y'])),999),shield=max(0,q['shield']-now),boost=max(0,q['boost']-now),overview=max(0,q['overview']-now),lights_on=self.lights_on,blocks=q['blocks'],breaking=({'x':q['breaking']['x'],'y':q['breaking']['y'],'remaining':max(0,q['breaking']['until']-now)} if q['breaking'] else None),event=(dict(q['event'],age=max(0,now-q['event'].get('at',now))) if q['event'] else None),calls=[{'id':v['id'],'name':v['name'],'x':v['x'],'y':v['y'],'remaining':round(v['until']-now,2)} for v in self.calls if v['team']==q['team'] and v['slot']!=q['slot'] and v['until']>now],nearby_slots=[v['slot'] for v in self.players.values() if v is not q and v['team']==q['team'] and not v['dead_until'] and v['online'] and line_of_sight(self.world['grid'],q,v,PLAYER_VISION_BOOST if q['light']>now else PLAYER_VISION)]) for q in self.players.values() if q['team']==self.active])
         if p:
-            out['me']={'lights_on':self.phase=='running' and p['team']==self.active and self.lights_on,'name':p['name'],'team':p['team'],'x':p['x'],'y':p['y'],'angle':p['angle'],'boost':max(0,p['boost']-now),'light':max(0,p['light']-now),'shield':max(0,p['shield']-now),'overview':max(0,p['overview']-now),'blocks':p['blocks'],'breaking':({'x':p['breaking']['x'],'y':p['breaking']['y'],'remaining':max(0,p['breaking']['until']-now)} if p['breaking'] else None),'sprint':max(0,p['sprint_until']-now),'sprint_cd':max(0,p['sprint_ready']-now),'threat':p['threat'],'push_cd':max(0,p['push_ready']-now),'pushed':max(0,p['pushed_until']-now),'call_cd':max(0,p['call_ready']-now),'deaths':p['deaths'],'dead':max(0,p['dead_until']-now),'immune':max(0,p['immune']-now),'event':(dict(p['event'],age=max(0,now-p['event'].get('at',now))) if p['event'] else None)}
+            out['me']={'lights_on':self.phase=='running' and p['team']==self.active and self.lights_on,'name':p['name'],'team':p['team'],'x':p['x'],'y':p['y'],'angle':p['angle'],'boost':max(0,p['boost']-now),'light':max(0,p['light']-now),'shield':max(0,p['shield']-now),'overview':max(0,p['overview']-now),'blocks':p['blocks'],'breaking':({'x':p['breaking']['x'],'y':p['breaking']['y'],'remaining':max(0,p['breaking']['until']-now)} if p['breaking'] else None),'sprint':max(0,p['sprint_until']-now),'sprint_cd':max(0,p['sprint_ready']-now),'threat':p['threat'],'push_cd':max(0,p['push_ready']-now),'shove':max(0,p.get('shove_until',0)-now),'pushed':max(0,p['pushed_until']-now),'call_cd':max(0,p['call_ready']-now),'deaths':p['deaths'],'dead':max(0,p['dead_until']-now),'immune':max(0,p['immune']-now),'event':(dict(p['event'],age=max(0,now-p['event'].get('at',now))) if p['event'] else None)}
             if self.phase=='running' and p['team']==self.active and not p['dead_until']:
                 out['calls']=[{'id':v['id'],'name':v['name'],'x':v['x'],'y':v['y'],'remaining':round(v['until']-now,2)} for v in self.calls if v['team']==p['team'] and v['slot']!=p['slot'] and v['until']>now]
             if self.world and p['team']==self.active:
                 # Only nearby, directly visible teammates are revealed; no global tracking.
                 if self.phase=='running' and not p['dead_until']:
-                    out['nearby']=[dict({k:q[k] for k in ('name','slot','x','y','angle','cpu')},moving=math.hypot(q['dx'],q['dy'])>.05 or q['cpu']) for q in self.players.values() if q is not p and q['team']==p['team'] and not q['dead_until'] and q['online'] and line_of_sight(self.world['grid'],p,q,PLAYER_VISION_BOOST if p['light']>now else PLAYER_VISION)]
+                    out['nearby']=[dict({k:q[k] for k in ('name','slot','x','y','angle','cpu')},moving=math.hypot(q['dx'],q['dy'])>.05 or q['cpu'],shove=max(0,q.get('shove_until',0)-now),pushed=max(0,q['pushed_until']-now)) for q in self.players.values() if q is not p and q['team']==p['team'] and not q['dead_until'] and q['online'] and line_of_sight(self.world['grid'],p,q,PLAYER_VISION_BOOST if p['light']>now else PLAYER_VISION)]
                     out['push_targets']=[{'slot':q['slot'],'name':q['name']} for _,_,q,m in self.push_options(p,now)][:1] if p['push_ready']<=now else []
-                out.update(world={'grid':self.world['grid'],'exit':self.world['exit'],'theme':self.world['theme'],'items':[{'x':v['x'],'y':v['y']} for v in self.world['items'] if self.lights_on or line_of_sight(self.world['grid'],p,v,PLAYER_VISION_BOOST if p['light']>now else PLAYER_VISION)]},mobs=[{k:v for k,v in m.items() if k in ('id','kind','x','y','angle','speed','trail','chase')} for m in self.mobs if self.lights_on or math.hypot(m['x']-p['x'],m['y']-p['y'])<11])
+                out.update(world={'grid':self.world['grid'],'exit':self.world['exit'],'theme':self.world['theme'],'items':[{'x':v['x'],'y':v['y']} for v in self.world['items'] if self.lights_on or line_of_sight(self.world['grid'],p,v,PLAYER_VISION_BOOST if p['light']>now else PLAYER_VISION)]},mobs=[dict({k:v for k,v in m.items() if k in ('id','kind','x','y','angle','speed','trail','chase')},stun=max(0,m.get('stunned_until',0)-now)) for m in self.mobs if self.lights_on or math.hypot(m['x']-p['x'],m['y']-p['y'])<11])
         return out
 
 HTML=r"""<!doctype html><html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no"><title>THE DARK MAZE</title><style>
@@ -1194,7 +1208,7 @@ async def test():
     assert sh.snapshot('player',pa)['push_targets']==[{'slot':q['slot'],'name':'Ally'}]
     sh.world['grid'][10][13]=1;assert not sh.push(pa,q['slot']);sh.world['grid'][10][13]=0
     assert not sh.push(pc,q['slot'])
-    assert sh.push(pa,q['slot']) and abs(q['x']-13.5)<.001 and p['push_ready']>time.monotonic()+19 and q['pushed_until']>time.monotonic() and not sh.push(pa,q['slot'])
+    assert sh.push(pa,q['slot']) and q.get('knock') is not None and p['push_ready']>time.monotonic()+19 and q['pushed_until']>time.monotonic() and not sh.push(pa,q['slot'])
     assert m['forced_slot']==q['slot'] and m['forced_until']>time.monotonic()
     q['deaths']=2;p['deaths']=1;sh.finish(p)
     assert sh.records[0]['deaths']==3 and sh.leaderboard()[0]['deaths']==3
