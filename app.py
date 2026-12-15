@@ -581,7 +581,7 @@ let scareTimer=0,toastTimer=0;
 function reward(k,silent=false){if(!silent)sound('item');let n=$('#reward'),labels={relocated:['↠','MOVED BY OPERATOR','운영자가 위치를 변경했습니다'],push_sent:['↠','TEAMMATE PUSHED','괴물 쪽으로 팀원을 밀었습니다'],pushed:['!','YOU WERE PUSHED','팀원에게 밀렸습니다'],breaker:['⛏','WALL BREAKER','벽 앞에서 BREAK · 벽 1칸 파괴'],broken:['✓','WALL BROKEN','새로운 통로가 열렸습니다'],overview:['✦','RARE · MAP REVEAL','전체 미로 공개 · 5초'],light:['✦','LIGHT BOOST','탐색 시야 범위 확대 · 15초'],speed:['ϟ','SPEED BOOST','이동 속도 증가 · 10초'],armor:['⛨','PROTECTION','괴물 공격 방어 · 20초'],sent:['✓','PRANK SENT','팀원에게 공포 효과 전달'],shield:['⛨','SHIELD BLOCKED','보호막으로 공격 방어']},v=labels[k];n.innerHTML='<b>'+v[0]+' '+v[1]+'</b><small>'+v[2]+'</small>';n.classList.remove('hidden');clearTimeout(toastTimer);toastTimer=setTimeout(()=>n.classList.add('hidden'),2400)}
 const ENEMY_NAMES={oni:'푸른 돌진 괴물',doctor:'의사 좀비',worker:'감염된 인부',suit:'호텔 고스트',spirit:'영안실 유령',mutant:'변이 실험체'};
 function deathPortrait(kind){
- if(kind==='oni'){let c=document.createElement('canvas');c.width=c.height=360;let x=c.getContext('2d');x.translate(180,180);x.scale(2.8,2.8);oniArt(x,0);return '<img src="'+c.toDataURL()+'" alt="ONI">'}
+ if(kind==='oni'){let c=document.createElement('canvas');c.width=c.height=360;let x=c.getContext('2d');x.translate(180,180);x.scale(3.4,3.4);oniArt(x,0);return '<img src="'+c.toDataURL()+'" alt="ONI">'}
  let c=document.createElement('canvas');c.width=360;c.height=360;let x=c.getContext('2d');let p={doctor:['#a2aa91','#d5d6c8','#87998d'],worker:['#77854e','#d9a435','#a8652d'],suit:['#a1c8d0','#303747','#d6d5c6'],spirit:['#526878','#dae5e5','#a4c4d0'],mutant:['#9a777e','#66545b','#91b34a']}[kind];
  if(!p)return face;
  x.imageSmoothingEnabled=false;let r=rnd(937);function b(a,y,w,h,color){x.fillStyle=color;x.fillRect(a*10,y*10,w*10,h*10)}
@@ -620,6 +620,7 @@ function ellipse(x,y,rx,ry,fill){ctx.fillStyle=fill;ctx.beginPath();ctx.ellipse(
 function limb(x,y,x2,y2,w,col){ctx.strokeStyle=col;ctx.lineWidth=w;ctx.lineCap='round';ctx.beginPath();ctx.moveTo(x,y);ctx.lineTo(x2,y2);ctx.stroke()}
 // Original voxel models, projected directly into the existing top-down world.
 const VOX={
+ oni:['#414a99','#777fca','#272d67','#151839'],oniDark:['#30285f','#555295','#191638','#100c24'],oniMouth:['#100b1a','#2d1836','#07050f','#030309'],oniTeeth:['#d3cdb2','#f6eedb','#a6a29b','#6c6574'],
  skin:['#bb9e82','#d1b69a','#9b7d66','#755d4b'],hair:['#342d28','#4a4035','#211e1b','#171614'],
  jacket:['#526c70','#6d8987','#394e54','#263a41'],pants:['#344654','#495c6e','#263540','#19252e'],
  boot:['#242a2a','#424a46','#151a1a','#101415'],pack:['#515c42','#727d58','#383f30','#272d24'],
@@ -633,10 +634,10 @@ const VOX={
  mutant:['#74646b','#a68b8a','#4f414e','#332a39'],mutcloth:['#a69a73','#c9b88c','#6f6853','#4c493d'],metal:['#53616c','#8699a3','#36434c','#1d2934'],toxin:['#749747','#c7ec80','#496a36','#344a28'],
  blood:['#682c25','#943c32','#4e201d','#331716'],lamp:['#b4ac83','#eee7b4','#827b5a','#49452f']
 };
-function human(p,t,scale,monster=false){
+function humanModel(p,t,scale,monster=false,ctx,now=performance.now()){
  ctx.save();ctx.translate(p.x*t,p.y*t);ctx.scale(t/39,t/39);
- let angle=(p.angle||0)+Math.PI/2,co=Math.cos(angle),si=Math.sin(angle),faces=[],part=0,now=performance.now(),kind=p.kind||'doctor';
- ellipse(2,4,monster?20:13,monster?21:13,monster&&['suit','spirit'].includes(kind)?'#81bfc324':'#0009');
+ let angle=(p.angle||0)+Math.PI/2,co=Math.cos(angle),si=Math.sin(angle),faces=[],part=0,kind=p.kind||'doctor';
+ ctx.fillStyle=monster&&['suit','spirit'].includes(kind)?'#81bfc324':'#0009';ctx.beginPath();ctx.ellipse(2,4,monster?20:13,monster?21:13,0,0,Math.PI*2);ctx.fill();
  function world(v){return [v[0]*co-v[1]*si,v[0]*si+v[1]*co,v[2]]}
  function project(v){return [v[0]-.22*v[2],v[1]-.52*v[2]]}
  function poly(v,color){ctx.fillStyle=color;ctx.beginPath();for(let i=0;i<v.length;i++){let q=project(v[i]);i?ctx.lineTo(q[0],q[1]):ctx.moveTo(q[0],q[1])}ctx.closePath();ctx.fill()}
@@ -659,7 +660,14 @@ function human(p,t,scale,monster=false){
   mesh(v.slice(4).concat(v.slice(0,4)),mat)}
  if(monster){
   let phase=now*.007*(.65+(p.speed||1.55)*.42)+(p.id||0)*1.7,step=Math.sin(phase),bob=Math.sin(phase*2)*.65;
-  if(kind==='doctor'){
+  if(kind==='oni'){
+   // Huge block head, hollow open jaw, asymmetric crawling limbs and jagged square teeth.
+   let run=Math.sin(now*.028),rise=Math.abs(run)*1.9;
+   box(0,11,3+rise,25,25,15,'oniDark','oniSkin');box(0,22,3,18,12,10,'oni');
+   for(let side of [-1,1]){let v=run*side;beam(side*18,4,14+rise,-7+v*10,6,10,9,'oni');beam(side*18,-7+v*10,6,-23+v*12,2,10,7,'oniDark');box(side*18,-25+v*12,.5,13,11,4,'oni','oniSkin');for(let j=-1;j<=1;j++)box(side*18+j*4,-32+v*12,.5,3,7,2.4,'oniDark');beam(side*8,22,9,34-v*9,5,8,8,'oni');box(side*8,37-v*9,1,9,12,4,'oniDark')}
+   box(0,-12,13+rise,34,30,27,'oni','oniFace');box(0,-28,13+rise,29,3,18,'oniMouth','oniGape');box(0,-28,9+rise,32,8,5,'oniDark','oniJaw');box(0,-28,31+rise,32,6,4,'oniDark');box(-11,-26,32+rise,13,6,4,'oniDark');box(11,-26,32+rise,11,6,4,'oniDark');box(0,-30,25+rise,6,5,6,'oni');
+   for(let j=-3;j<=3;j++){box(j*3.7,-30,28.5+rise,2.5,3,3+(j%2===0?1:0),'oniTeeth');box(j*3.7,-30,14+rise,2.6,3,3+(j%2!==0?1:0),'oniTeeth')}
+  }else if(kind==='doctor'){
    // White coat, surgical scrubs and mask, crawling with alternating joints.
    box(0,4,3+bob,13,22,9,'coat','doctorCoat');box(0,15,2,11,9,7,'scrubs');
    for(let side of [-1,1]){let v=step*side;beam(side*9,-4,8+bob,-10+v*5,3,5,5,'coat');beam(side*9,-10+v*5,3,-20+v*7,2,5,4,'coat');box(side*9,-21+v*7,.6,6,6,3,'zombie','claws');beam(side*5,14,5,21-v*5,7,5.5,5,'scrubs');beam(side*5,21-v*5,7,26-v*6,1.7,5,4,'scrubs');box(side*5,27-v*6,.5,5,6,3,'boot')}
@@ -704,6 +712,9 @@ function human(p,t,scale,monster=false){
    tile(q,.36,.18,.28,.13,detail==='zface'?'#3c1a17':'#765647');if(detail==='zface'){tile(q,.45,0,.15,.2,'#802e26');tile(q,.12,.3,.13,.19,'#4a3025')}
   }
   if(detail==='zface'&&k===1){tile(q,.12,.13,.25,.25,'#46553a');tile(q,.63,.5,.24,.16,'#812e27')}
+  if(detail==='oniFace'&&(k===2||k===1)){tile(q,.08,.55,.32,.24,'#100c23');tile(q,.59,.61,.29,.2,'#100c23');tile(q,.22,.63,.09,.08,'#e1d9f0');tile(q,.68,.67,.08,.08,'#e1d9f0');tile(q,.09,.84,.29,.09,'#292454');tile(q,.56,.86,.34,.08,'#292454');if(k===1){tile(q,.19,.1,.62,.25,'#120b20');for(let j=0;j<6;j++)tile(q,.22+j*.095,.12,.055,.065,'#d3cdb2')}}
+  if(detail==='oniGape'&&k===2){tile(q,.1,.06,.8,.89,'#05030b');tile(q,.18,.12,.65,.18,'#35182e');for(let j=0;j<7;j++){tile(q,.09+j*.12,.76,.075,.15,'#ece6d3');tile(q,.09+j*.12,.07,.075,.13,'#c5bea9')}}
+  if(detail==='oniSkin'){tile(q,.14,.35,.19,.19,'#27224e');tile(q,.61,.66,.24,.12,'#6568a5')}
   if(detail==='doctorFace'&&k===2){tile(q,.14,.55,.25,.17,'#14221b');tile(q,.62,.55,.25,.17,'#14221b');tile(q,.22,.57,.09,.08,'#b8d0a0');tile(q,.68,.57,.09,.08,'#b8d0a0')}
   if(detail==='doctorCoat'){tile(q,.12,.2,.2,.25,'#863c35');tile(q,.65,.5,.2,.13,'#a64c40');if(k===2){tile(q,.45,0,.1,.95,'#627b70');tile(q,.12,.63,.18,.13,'#d6e6dc')}}
   if(detail==='bloodyMask'){tile(q,.35,.13,.4,.3,'#87423b')}
@@ -721,6 +732,15 @@ function human(p,t,scale,monster=false){
   if(detail==='lamp'&&k===2)tile(q,.14,.14,.72,.72,'#fff3bb');
  }
  ctx.restore()
+}
+// Cache voxel poses as original pixel-art sprites rather than drawing hundreds of faces per frame.
+const voxelCache=new Map(),VOXEL_LIMIT=192;
+function human(p,t,moving,monster=false){
+ const kind=monster?p.kind||'doctor':'player',heading=((Math.round((p.angle||0)*8/Math.PI)%16)+16)%16;
+ const running=p.sprint>0,breaking=!!p.breaking,animated=monster||moving||breaking,phase=animated?Math.floor(performance.now()/(kind==='oni'?58:running?70:100))%8:0;
+ const punch=breaking?Math.floor(Math.max(0,1.2-p.breaking.remaining)*12)%8:0,key=[kind,heading,phase,running?1:0,breaking?punch+1:0,animated?1:0].join(':');
+ let sprite=voxelCache.get(key);if(!sprite){sprite=document.createElement('canvas');sprite.width=sprite.height=160;const c=sprite.getContext('2d');c.translate(80,80);c.scale(1.25,1.25);let q={x:0,y:0,angle:heading*Math.PI/8,kind,sprint:running?1:0,breaking:breaking?{remaining:1.2-punch/12}:null,speed:kind==='oni'?18:2.5};humanModel(q,39,animated?1:0,monster,c,phase*(kind==='oni'?58:running?70:100));voxelCache.set(key,sprite);if(voxelCache.size>VOXEL_LIMIT)voxelCache.delete(voxelCache.keys().next().value)}
+ const size=128*t/39;ctx.save();ctx.imageSmoothingEnabled=false;ctx.drawImage(sprite,p.x*t-size/2,p.y*t-size/2,size,size);ctx.restore()
 }
 const ENV={
  'WARD 09':{label:'폐병원',floor:['#769b81','#aac9a5','#4f755d','#334c40'],wall:['#c4d2bc','#e3e7cb','#738e77','#476951'],light:'#c6f5c4',fog:'#9ed8a7',prop:'hospital'},
@@ -879,7 +899,7 @@ function drawCalls(me,t,cx,cy,now,provided=null){
  ctx.restore()
 }
 let moveMode=false,moveSelection=null,movePointer=null,moveRound=null,adminMap=null,raidMode=false,raidDirection='right',raidHover=null,raidPending=0;
-const oniImage=new Image();oniImage.src='data:image/webp;base64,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';
+
 function adminEntity(sel){if(!sel)return null;return (sel.entity==='player'?S.players||[]:S.mobs||[]).find(q=>(sel.entity==='player'?q.slot:q.id)===sel.id)}
 function mapPoint(e){let r=C.getBoundingClientRect();return {x:(e.clientX-r.left)*W/r.width,y:(e.clientY-r.top)*H/r.height}}
 function adminCell(pos){let m=adminMap;if(!m)return null;let x=Math.floor((pos.x-m.cx)/m.t),y=Math.floor((pos.y-m.cy)/m.t);return {x,y,valid:S.world?.grid[y]?.[x]===0}}
@@ -899,12 +919,7 @@ function drawAdminHandles(t,cx,cy){
  let rstatus=$('#raidStatus');if(rstatus)rstatus.textContent=S.raid?(S.raid.warning>0?'경고 '+Math.ceil(S.raid.warning)+'초':'돌진 중'):raidMode?'공격할 줄 선택':'대기 중';
  ctx.restore();
 }
-function oniArt(c,phase){
- c.save();c.translate(0,Math.sin(phase)*2);c.shadowColor='#3439e6';c.shadowBlur=12;
- if(oniImage.complete&&oniImage.naturalWidth)c.drawImage(oniImage,-52,-58,104,104);
- else {c.fillStyle='#353d87';c.beginPath();c.ellipse(0,-13,35,43,0,0,Math.PI*2);c.fill();c.fillStyle='#080819';c.beginPath();c.ellipse(0,5,25,27,0,0,Math.PI*2);c.fill();c.fillRect(-24,-27,15,11);c.fillRect(9,-27,15,11);c.fillStyle='#e9e9eb';for(let i=-4;i<=4;i++){c.beginPath();c.moveTo(i*5-2,-9);c.lineTo(i*5+2,-9);c.lineTo(i*5,0);c.fill();c.beginPath();c.moveTo(i*5-2,23);c.lineTo(i*5+2,23);c.lineTo(i*5,14);c.fill()}}
- c.restore()
-}
+function oniArt(c,phase){humanModel({x:0,y:0,angle:Math.PI/2,kind:'oni',speed:18},39,1,true,c,phase*40)}
 function raidNow(now){let a=S.raid;if(!a)return null;let age=Math.max(0,(now-snapshotAt)/1000),warning=Math.max(0,a.warning-age),travel=Math.max(0,age-a.warning),progress=a.warning>0?-1.5+travel*a.speed:a.progress+age*a.speed;return progress>=32.5?null:{...a,warning,progress:Math.min(32.5,progress)}}
 function drawRaidBand(a,n,t,cx,cy,alpha){
  let h=['left','right'].includes(a.direction),v=a.lane,half=a.half_width,xx=h?cx:cx+(v-half)*t,yy=h?cy+(v-half)*t:cy,ww=h?n*t:2*half*t,hh=h?2*half*t:n*t;
@@ -924,7 +939,7 @@ function drawRaid(w,t,cx,cy,now,me){
    if(w.grid[y]?.[x]!==1||d<-.55||d>1.8)continue;
    if(!me||me.lights_on||Math.hypot(x+.5-me.x,y+.5-me.y)<sightRadius(me)+.25){ctx.fillStyle='#100d1e';ctx.fillRect(x*t,y*t,t,t);ctx.drawImage(pixelTile(e,false,(x+y)%8),x*t,y*t,t,t);ctx.fillStyle='#4f387b77';ctx.fillRect(x*t,y*t,t,t);for(let j=0;j<9;j++){let q=(j*7+x*13+y*19)%17/17,r=(j*11+y*7)%19/19;ctx.fillStyle=e.wall[j%4];let z=t*(.07+q*.12);ctx.fillRect((x+q+(h?-d*.18:0))*t,(y+r+(!h?-d*.18:0))*t,z,z)}}
   }
-  ctx.translate(ax*t,ay*t);let ang={right:0,left:Math.PI,down:Math.PI/2,up:-Math.PI/2}[a.direction];ctx.save();ctx.rotate(ang);for(let j=0;j<12;j++){let l=(1+j*.11)*t,x=-l-(now*.06+j*19)%(t*1.5),y=(j%6-2.5)*t*.22;ctx.strokeStyle=j%2?'#a2a5f380':'#5744dba0';ctx.lineWidth=1.4;ctx.beginPath();ctx.moveTo(x,y);ctx.lineTo(x-t*.65,y);ctx.stroke()}ctx.restore();ctx.scale(t/40,t/40);if(a.direction==='left')ctx.scale(-1,1);oniArt(ctx,now*.04);ctx.restore()
+  ctx.save();ctx.translate(ax*t,ay*t);let ang={right:0,left:Math.PI,down:Math.PI/2,up:-Math.PI/2}[a.direction];ctx.save();ctx.rotate(ang);for(let j=0;j<12;j++){let l=(1+j*.11)*t,x=-l-(now*.06+j*19)%(t*1.5),y=(j%6-2.5)*t*.22;ctx.strokeStyle=j%2?'#a2a5f380':'#5744dba0';ctx.lineWidth=1.4;ctx.beginPath();ctx.moveTo(x,y);ctx.lineTo(x-t*.65,y);ctx.stroke()}ctx.restore();ctx.restore();if(!me||me.lights_on||Math.hypot(ax-me.x,ay-me.y)<=sightRadius(me)+.8)human({x:ax,y:ay,angle:ang,kind:'oni',speed:18},t,1,true);ctx.restore()
  }
  if(me){let danger=Math.abs((h?me.y:me.x)-a.lane)<=a.half_width+.18;ctx.save();ctx.strokeStyle=danger?'#ff554b':'#9f3839';ctx.lineWidth=danger?5:2;ctx.strokeRect(2,2,W-4,H-4);ctx.fillStyle='#19090ce8';ctx.fillRect(W/2-110,108,220,69);ctx.strokeStyle='#ee6258';ctx.strokeRect(W/2-110,108,220,69);ctx.fillStyle='#ffae9c';ctx.font='bold 12px monospace';ctx.textAlign='center';ctx.fillText(danger?'DANGER · GET OUT OF THE LINE':'ONI RUSH · '+({right:'→',left:'←',down:'↓',up:'↑'}[a.direction]),W/2,126);ctx.font='bold 30px monospace';ctx.fillStyle='#fff0dc';ctx.fillText(a.warning>0?String(Math.ceil(a.warning)):'RUN!',W/2,160);ctx.restore()}
  if(role==='player'||role==='screen'||role==='admin')raidSiren(a.id+':'+Math.ceil(a.warning),Math.ceil(a.warning))
