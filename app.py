@@ -27,6 +27,9 @@ PUSH_RANGE=1.65
 PUSH_COOLDOWN=20
 PUSH_LOCK=.65
 PUSH_DISTANCE=2.0
+RAID_WARNING=3.0
+RAID_SPEED=18.0
+RAID_HALF_WIDTH=0.9
 DIR=[(1,0),(-1,0),(0,1),(0,-1)]
 def maze(seed):
     r=random.Random(seed); g=[[1]*N for _ in range(N)]; g[1][1]=0; stack=[(1,1)]
@@ -113,7 +116,7 @@ def assign():
     a=list(range(5))*2;random.shuffle(a);return a
 class Arena:
     def __init__(self):
-        self.players={};self.sockets={};self.assignment=assign();self.records={};self.active=None;self.phase='lobby';self.start=0;self.world=None;self.mobs=[];self.tick=0;self.winner=None;self.next_mob=0;self.calls=[];self.broadcast={'mode':'auto','slot':None};self.lights_on=False;self.round_id=None;self.round_serial=0;self.relocations=0
+        self.players={};self.sockets={};self.assignment=assign();self.records={};self.active=None;self.phase='lobby';self.start=0;self.world=None;self.mobs=[];self.tick=0;self.winner=None;self.next_mob=0;self.calls=[];self.broadcast={'mode':'auto','slot':None};self.lights_on=False;self.round_id=None;self.round_serial=0;self.relocations=0;self.raid=None
     def counts(self,t):return sum(p['team']==t for p in self.players.values())
     def new(self,name,t,cpu=False):
         if t in self.records or self.counts(t)>=7 or self.phase=='running' and t==self.active:raise ValueError('Team unavailable / 팀 정원 초과 또는 경기 중')
@@ -132,7 +135,7 @@ class Arena:
     def begin(self,t,countdown=COUNTDOWN_SECONDS):
         if self.phase=='running' or self.counts(t)!=7:raise ValueError('Exactly 7 members required; finish the active match first.')
         self.records.pop(t,None);self.round_serial+=1
-        self.active=t;self.round_id=secrets.token_hex(8);self.relocations=0;self.phase='running';self.start=time.monotonic()+countdown;self.world=clone(MAPS[self.assignment[t]]);self.rng=random.Random(9817+self.assignment[t]);self.mobs=[];self.winner=None;self.next_mob=self.start+5;self.initial_wave=False;self.calls=[];self.broadcast={'mode':'auto','slot':None};self.lights_on=False
+        self.active=t;self.round_id=secrets.token_hex(8);self.relocations=0;self.raid=None;self.phase='running';self.start=time.monotonic()+countdown;self.world=clone(MAPS[self.assignment[t]]);self.rng=random.Random(9817+self.assignment[t]);self.mobs=[];self.winner=None;self.next_mob=self.start+5;self.initial_wave=False;self.calls=[];self.broadcast={'mode':'auto','slot':None};self.lights_on=False
         for p in self.players.values():
             if p['team']==t:
                 p.pop('way',None)
@@ -141,10 +144,10 @@ class Arena:
         if self.phase!='running':return
         elapsed=round(max(0,time.monotonic()-self.start),3)
         self.records[self.active]={'seconds':elapsed if p else None,'winner':p['name'] if p else 'DNF','deaths':sum(q['deaths'] for q in self.players.values() if q['team']==self.active)}
-        self.winner=p['name'] if p else 'DNF';self.phase='finished';self.calls=[];self.broadcast={'mode':'results','slot':None};self.lights_on=False
+        self.raid=None;self.winner=p['name'] if p else 'DNF';self.phase='finished';self.calls=[];self.broadcast={'mode':'results','slot':None};self.lights_on=False
     def lobby(self):
         if self.phase=='running':self.finish()
-        self.phase='lobby';self.active=None;self.world=None;self.mobs=[];self.calls=[];self.broadcast={'mode':'auto','slot':None};self.lights_on=False
+        self.phase='lobby';self.raid=None;self.active=None;self.world=None;self.mobs=[];self.calls=[];self.broadcast={'mode':'auto','slot':None};self.lights_on=False
     def reset(self):
         self.lobby();self.players.clear();self.records.clear();self.assignment=assign();self.winner=None
     def valid(self,x,y,r=.19):
@@ -226,6 +229,7 @@ class Arena:
         if now<self.start:return
         ps=[p for p in self.players.values() if p['team']==self.active]
         ex=self.world['exit']
+        self.step_raid(now,ps)
         for p in ps:
             if p['dead_until']:
                 if now<p['dead_until']:continue
@@ -311,6 +315,34 @@ class Arena:
                     if p['shield']>now:p['shield']=0;p['immune']=now+3;m['chase']=0;m['speed']=chase_speed(0);self.event(p,'shield')
                     else:
                         p.update(dead_until=now+3,dx=0,dy=0,boost=0,light=0,shield=0,overview=0,breaking=None,sprint_until=0,pushed_until=0,threat=False);p['deaths']+=1;p.pop('way',None);m['chase']=0;m['speed']=chase_speed(0);self.event(p,'caught_'+m.get('kind',ENEMY_TYPES[self.assignment[self.active]]))
+    def launch_raid(self,round_id,direction,lane):
+        now=time.monotonic()
+        if self.phase!='running' or now<self.start or round_id!=self.round_id:raise ValueError('경기 중에만 공격할 수 있습니다.')
+        if direction not in ('right','left','down','up') or not isinstance(lane,int) or not 1<=lane<N-1:raise ValueError('공격 방향과 줄을 선택하세요.')
+        if self.raid:raise ValueError('기존 공격이 진행 중입니다.')
+        self.raid={'id':secrets.token_hex(6),'direction':direction,'lane':lane+.5,'start':now+RAID_WARNING,'last':-1.5,'hit':set()}
+    def raid_position(self,now):
+        return min(N+1.5,max(-1.5,(now-self.raid['start'])*RAID_SPEED-1.5))
+    def raid_snapshot(self,now):
+        if not self.raid:return None
+        a=self.raid
+        return {'id':a['id'],'direction':a['direction'],'lane':a['lane'],'warning':max(0,a['start']-now),'progress':self.raid_position(now),'speed':RAID_SPEED,'half_width':RAID_HALF_WIDTH}
+    def step_raid(self,now,ps):
+        a=self.raid
+        if not a or now<a['start']:return
+        pos=self.raid_position(now);prev=a['last'];horizontal=a['direction'] in ('right','left');reverse=a['direction'] in ('left','up')
+        for p in ps:
+            if p['dead_until'] or p['immune']>now or p['slot'] in a['hit']:continue
+            along=p['x'] if horizontal else p['y'];cross=p['y'] if horizontal else p['x']
+            if reverse:along=N-along
+            if abs(cross-a['lane'])<=RAID_HALF_WIDTH and prev-0.9<=along<=pos+0.9:
+                a['hit'].add(p['slot'])
+                if p['shield']>now:
+                    p['shield']=0;p['immune']=now+3;self.event(p,'shield')
+                else:
+                    p.update(dead_until=now+3,dx=0,dy=0,boost=0,light=0,shield=0,overview=0,breaking=None,sprint_until=0,pushed_until=0,threat=False);p['deaths']+=1;p.pop('way',None);self.event(p,'caught_oni')
+        a['last']=pos
+        if pos>=N+1.5:self.raid=None
     def relocate(self,round_id,kind,ident,x,y):
         if self.phase!='running' or time.monotonic()<self.start or round_id!=self.round_id:raise ValueError('이동 가능한 경기 상태가 아닙니다.')
         if kind not in ('player','monster') or not math.isfinite(x) or not math.isfinite(y):raise ValueError('Invalid relocation')
@@ -354,6 +386,7 @@ class Arena:
     def snapshot(self,role,pid=None):
         now=time.monotonic();p=self.players.get(pid);spectator=role in ('admin','screen')
         out={'phase':self.phase,'round_serial':self.round_serial,'active':self.active,'records':self.records,'leaderboard':self.leaderboard(),'winner':self.winner,'countdown':max(0,round(self.start-now,3)) if self.phase=='running' else 0,'elapsed':round(max(0,now-self.start),2) if self.phase=='running' else (self.records.get(self.active,{}).get('seconds') or 0),'teams':[{'name':t,'color':COLORS[i],'count':self.counts(i),'online':sum(p['team']==i and p['online'] and not p['cpu'] for p in self.players.values()),'cpu_count':sum(p['team']==i and p['cpu'] for p in self.players.values()),'map':self.assignment[i] if spectator else None,'members':[{'name':q['name'],'cpu':q['cpu'],'online':q['online'],'slot':q['slot']} for q in self.players.values() if q['team']==i] if role=='admin' else []} for i,t in enumerate(TEAMS)]}
+        if self.phase=='running' and (spectator or p and p['team']==self.active):out['raid']=self.raid_snapshot(now)
         if spectator:
             out['broadcast']=self.broadcast;out['lights_on']=self.lights_on
             if role=='admin':out.update(round_id=self.round_id,relocations=self.relocations)
@@ -407,7 +440,7 @@ HTML=r"""<!doctype html><html lang="ko"><head><meta charset="utf-8"><meta name="
 #countdown.lab{--cd-bg:#2f4127;--cd-accent:#d2ff8d;--cd-glow:#a3d660}#countdown.lab .cdDigits{clip-path:polygon(14% 0,86% 0,100% 14%,100% 86%,86% 100%,14% 100%,0 86%,0 14%);border:4px solid #b4da75;background:repeating-linear-gradient(0deg,#d5ff9b12 0 2px,#071008 2px 5px)}#countdown.lab .cdNumber{color:#c6ff7d;text-shadow:4px 5px #324e21,0 0 25px #a1e850}
 @keyframes cdBeat{0%{transform:scale(1.2);opacity:.35}25%{transform:scale(1);opacity:1}100%{transform:scale(.97);opacity:1}}@keyframes cdGo{0%,60%{opacity:1}100%{opacity:0}}#countdown.go .cdNumber{font-size:clamp(60px,15vw,140px);letter-spacing:.02em}
 #pushBtn{position:absolute;right:144px;bottom:132px;z-index:6;width:80px;height:68px;border:2px solid #df6765;border-radius:12px;background:#4d2225ee;color:#ffe3d9;display:grid;place-content:center;gap:1px;padding:5px;touch-action:manipulation;box-shadow:0 0 18px #d33b425e;letter-spacing:0}#pushBtn .pushIcon{font-size:25px;line-height:1}#pushBtn b{font-size:12px}#pushBtn small{font-size:9px;max-width:70px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}#pushBtn.hidden{display:none}#pushBtn:disabled{opacity:.48;box-shadow:none}#rank .deathTotal{font-size:11px;color:#e8a59c;margin-left:6px}.rankHead,.rankLine{grid-template-columns:64px 1fr 1fr .65fr 1.2fr}.liveBoard .rankHead,.liveBoard .rankLine{grid-template-columns:22px .8fr 1fr .55fr}.liveBoard .rankHead span:last-child,.liveBoard .rankLine span:last-child{display:none}.deathCol{color:#efa99f;text-align:center;font-variant-numeric:tabular-nums}@media(max-width:850px){.rankHead,.rankLine{grid-template-columns:30px .8fr 1fr .6fr 1fr;gap:4px;padding:7px;font-size:11px}}@media(max-width:360px){#pushBtn{right:112px;bottom:112px;width:67px;height:61px}}
-</style></head><body><canvas id="view"></canvas><header class="top"><strong>THE DARK MAZE <small id="mode"></small><small style="font-size:9px;opacity:.65"> · 2.21.1</small></strong><span class="clock" id="clock">00:00.00</span><div class="line"><button id="audio">SOUND ON</button><button id="fs">⛶</button><button id="back" class="hidden">LOBBY</button></div></header><div id="menu"></div><aside id="operator" class="hidden"></aside><div id="hud" class="hidden"></div><div id="liveRank" class="screenRank hidden"></div><div id="stick" class="hidden"><div id="knob"></div></div><button id="callBtn" class="hidden" type="button" aria-label="Call teammates"><span class="callIcon">◖))</span><b>I'M HERE!</b><small id="callTime">READY</small></button><button id="pushBtn" type="button" class="hidden" aria-label="Push teammate"><span class="pushIcon">↠</span><b>PUSH</b><small id="pushTime">READY</small></button><button id="sprintBtn" type="button" class="hidden" aria-label="Sprint"><span class="bolt">ϟ</span><b>SPRINT</b><small id="sprintTime">READY</small></button><button id="breakBtn" type="button" class="hidden" aria-label="Break wall"><span class="tool">⛏</span><b>BREAK</b><small id="breakCount">1 BLOCK</small></button><div id="reward" class="hidden"></div><div id="victory" class="hidden" aria-live="polite"></div><div id="countdown" class="hidden" aria-live="polite"></div><div id="scare" class="hidden"></div><div id="notice"></div><script>
+</style></head><body><canvas id="view"></canvas><header class="top"><strong>THE DARK MAZE <small id="mode"></small><small style="font-size:9px;opacity:.65"> · 2.22.0</small></strong><span class="clock" id="clock">00:00.00</span><div class="line"><button id="audio">SOUND ON</button><button id="fs">⛶</button><button id="back" class="hidden">LOBBY</button></div></header><div id="menu"></div><aside id="operator" class="hidden"></aside><div id="hud" class="hidden"></div><div id="liveRank" class="screenRank hidden"></div><div id="stick" class="hidden"><div id="knob"></div></div><button id="callBtn" class="hidden" type="button" aria-label="Call teammates"><span class="callIcon">◖))</span><b>I'M HERE!</b><small id="callTime">READY</small></button><button id="pushBtn" type="button" class="hidden" aria-label="Push teammate"><span class="pushIcon">↠</span><b>PUSH</b><small id="pushTime">READY</small></button><button id="sprintBtn" type="button" class="hidden" aria-label="Sprint"><span class="bolt">ϟ</span><b>SPRINT</b><small id="sprintTime">READY</small></button><button id="breakBtn" type="button" class="hidden" aria-label="Break wall"><span class="tool">⛏</span><b>BREAK</b><small id="breakCount">1 BLOCK</small></button><div id="reward" class="hidden"></div><div id="victory" class="hidden" aria-live="polite"></div><div id="countdown" class="hidden" aria-live="polite"></div><div id="scare" class="hidden"></div><div id="notice"></div><script>
 'use strict';
 const $=s=>document.querySelector(s), C=$('#view'),ctx=C.getContext('2d'),menu=$('#menu'),op=$('#operator'),hud=$('#hud'),stick=$('#stick'),knob=$('#knob'),notice=$('#notice'), role=new URLSearchParams(location.search).get('role')||'player', names=['RED','BLUE','GREEN','YELLOW','PURPLE','ORANGE','PINK','CYAN','WHITE','BLACK'],colors=['#e85b59','#629cfc','#60c895','#edc15d','#b58af5','#f18d4e','#e68cb1','#66d9de','#dddfe7','#8d96a8'];
 let S={phase:'lobby',teams:names.map((name,i)=>({name,color:colors[i],count:0,members:[]})),records:{}},socket,token=localStorage.getItem('darkMazeToken')||'',pin=sessionStorage.getItem('mazePin')||'',authed=false,connected=false,selected=0,practice=null,uiKey='',lastEvent='',audioCtx=null,muted=false,dx=0,dy=0,keys={},lastFoot=0,W=1,H=1, last=performance.now(), cam=null, lastWorld=null, ambient=null,callPending=0,callSentUntil=0,practiceMap=0,snapshotAt=performance.now();
@@ -415,7 +448,7 @@ $('#mode').textContent=role==='admin'?' / CONTROL':role==='screen'?' / BROADCAST
 const esc=s=>String(s??'').replace(/[&<>"']/g,x=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[x]));
 const fmt=t=>{if(t==null)return 'DNF';let ms=Math.max(0,Math.round(t*1000));return String(Math.floor(ms/60000)).padStart(2,'0')+':'+String(Math.floor(ms/1000)%60).padStart(2,'0')+'.'+String(ms%1000).padStart(3,'0')};
 function send(o){if(socket?.readyState===1)socket.send(JSON.stringify(o))}
-function connect(){socket=new WebSocket((location.protocol==='https:'?'wss://':'ws://')+location.host+'/ws');socket.onopen=()=>{connected=true;send({type:'hello',role,token,pin});notice.textContent='CONNECTED'};socket.onmessage=e=>{let m=JSON.parse(e.data);if(m.type==='state'){let old=S;S=m.data;snapshotAt=performance.now();authed=true;if(!S.me&&token&&role==='player'){token='';localStorage.removeItem('darkMazeToken')}if(practice&&S.phase==='running'&&S.me?.team===S.active){practice=null;cam=null;uiKey='';clearVictory();clearEffects();release();keys={}}if(old.phase==='running'&&S.phase!=='running'&&!practice&&(role==='screen'||role==='admin'||S.me?.team===old.active)){clearEffects();release();let r=S.records[old.active];if(r?.seconds!=null&&(role==='screen'||role==='player'&&S.me?.team===old.active&&!practice))celebrateEscape(r.winner,r.seconds)}if(S.phase==='running'&&(old.phase!=='running'||old.active!==S.active||old.round_serial!==S.round_serial)&&(role==='screen'||S.me?.team===S.active)){clearVictory();clearEffects();release();keys={};cam=null;lastEvent='';cdKey='';cdWasActive=false;cdGoUntil=0}if(S.phase==='running'&&S.me?.team===S.active&&S.me?.event&&S.me.event.id!==lastEvent){lastEvent=S.me.event.id;scare(S.me.event.kind)}updateUI()}else if(m.type==='relocate_ack'){notice.textContent='이동 완료 · '+Math.floor(m.x)+', '+Math.floor(m.y);if(role==='admin'&&$('#moveStatus'))$('#moveStatus').textContent=notice.textContent}else if(m.type==='joined'){token=m.token;localStorage.setItem('darkMazeToken',token)}else if(m.type==='call_ack'){callPending=0;if(S.me)S.me.call_cd=20;callSentUntil=performance.now()+1300;updateCallButton()}else if(m.type==='call_denied'){callPending=0;updateCallButton()}else if(m.type==='left'){token='';localStorage.removeItem('darkMazeToken');uiKey='';clearEffects()}else if(m.type==='error'){notice.textContent=m.message;if(role==='admin'&&$('#moveStatus'))$('#moveStatus').textContent=m.message;if(m.auth){authed=false;pin='';sessionStorage.removeItem('mazePin');uiKey='';updateUI()}}};socket.onclose=()=>{connected=false;release();keys={};notice.textContent='RECONNECTING…';setTimeout(connect,1500)}}
+function connect(){socket=new WebSocket((location.protocol==='https:'?'wss://':'ws://')+location.host+'/ws');socket.onopen=()=>{connected=true;send({type:'hello',role,token,pin});notice.textContent='CONNECTED'};socket.onmessage=e=>{let m=JSON.parse(e.data);if(m.type==='state'){let old=S;S=m.data;snapshotAt=performance.now();authed=true;if(!S.me&&token&&role==='player'){token='';localStorage.removeItem('darkMazeToken')}if(practice&&S.phase==='running'&&S.me?.team===S.active){practice=null;cam=null;uiKey='';clearVictory();clearEffects();release();keys={}}if(old.phase==='running'&&S.phase!=='running'&&!practice&&(role==='screen'||role==='admin'||S.me?.team===old.active)){clearEffects();release();let r=S.records[old.active];if(r?.seconds!=null&&(role==='screen'||role==='player'&&S.me?.team===old.active&&!practice))celebrateEscape(r.winner,r.seconds)}if(S.phase==='running'&&(old.phase!=='running'||old.active!==S.active||old.round_serial!==S.round_serial)&&(role==='screen'||S.me?.team===S.active)){clearVictory();clearEffects();release();keys={};cam=null;lastEvent='';cdKey='';cdWasActive=false;cdGoUntil=0}if(S.phase==='running'&&S.me?.team===S.active&&S.me?.event&&S.me.event.id!==lastEvent){lastEvent=S.me.event.id;scare(S.me.event.kind)}updateUI()}else if(m.type==='raid_ack'){notice.textContent='ONI RUSH · 공격 시작';if($('#raidStatus'))$('#raidStatus').textContent='공격 시작'}else if(m.type==='relocate_ack'){notice.textContent='이동 완료 · '+Math.floor(m.x)+', '+Math.floor(m.y);if(role==='admin'&&$('#moveStatus'))$('#moveStatus').textContent=notice.textContent}else if(m.type==='joined'){token=m.token;localStorage.setItem('darkMazeToken',token)}else if(m.type==='call_ack'){callPending=0;if(S.me)S.me.call_cd=20;callSentUntil=performance.now()+1300;updateCallButton()}else if(m.type==='call_denied'){callPending=0;updateCallButton()}else if(m.type==='left'){token='';localStorage.removeItem('darkMazeToken');uiKey='';clearEffects()}else if(m.type==='error'){notice.textContent=m.message;if(role==='admin'&&$('#moveStatus'))$('#moveStatus').textContent=m.message;if(m.auth){authed=false;pin='';sessionStorage.removeItem('mazePin');uiKey='';updateUI()}}};socket.onclose=()=>{connected=false;release();keys={};notice.textContent='RECONNECTING…';setTimeout(connect,1500)}}
 function wallTarget(w,p){if(!w||!p)return null;let x=Math.floor(p.x),y=Math.floor(p.y),dx=Math.cos(p.angle||0),dy=Math.sin(p.angle||0);if(Math.abs(dx)>=Math.abs(dy))x+=dx>=0?1:-1;else y+=dy>=0?1:-1;return x>0&&y>0&&y<w.grid.length-1&&x<w.grid[y].length-1&&w.grid[y][x]===1&&Math.hypot(x+.5-p.x,y+.5-p.y)<=1.48?{x,y}:null}
 function updateBreakButton(){let b=$('#breakBtn'),p=practice?.me||livePlayer(),w=practice?.world||S.world,active=role==='player'&&(!!practice||(connected&&S.phase==='running'&&p?.team===S.active&&!!w));b.classList.toggle('hidden',!active||!p?.blocks);if(!active||!p?.blocks)return;b.disabled=!!(p.dead||p.breaking||(!practice&&S.countdown>0)||!wallTarget(w,p));$('#breakCount').textContent=p.breaking?'BREAKING…':p.blocks+' BLOCK'+(p.blocks>1?'S':'')}
 function startBreak(){let p=practice?.me||S.me,w=practice?.world||S.world,target=wallTarget(w,p);if(!p?.blocks||p.dead||p.breaking||!target)return;if(practice){p.angle=Math.atan2(target.y+.5-p.y,target.x+.5-p.x);p.breaking={...target,remaining:1.2};release();updateBreakButton()}else send({type:'break'})}
@@ -545,8 +578,9 @@ const face='<svg viewBox="0 0 480 540" xmlns="http://www.w3.org/2000/svg"><defs>
 function handArt(id){return '<svg viewBox="0 0 440 570" xmlns="http://www.w3.org/2000/svg"><defs><linearGradient id="'+id+'s" x1="0" y1=".2" x2="1" y2=".7"><stop stop-color="#1b2221"/><stop offset=".23" stop-color="#656b60"/><stop offset=".48" stop-color="#b1ac98"/><stop offset=".7" stop-color="#777b6f"/><stop offset="1" stop-color="#232a28"/></linearGradient><radialGradient id="'+id+'n"><stop stop-color="#b6b7a5"/><stop offset=".7" stop-color="#7b8274"/><stop offset="1" stop-color="#393f39"/></radialGradient><filter id="'+id+'r"><feTurbulence type="fractalNoise" baseFrequency=".075" numOctaves="4" seed="11" result="n"/><feColorMatrix in="n" type="saturate" values="0" result="g"/><feComposite in="g" in2="SourceGraphic" operator="in" result="c"/><feBlend in="SourceGraphic" in2="c" mode="multiply"/></filter></defs><g filter="url(#'+id+'r)"><path d="M17 570Q45 471 88 411Q102 386 92 351L39 267Q18 236 31 216Q45 199 62 216L115 275 100 225 57 108Q50 82 66 75Q82 65 94 93L144 204 123 53Q120 19 142 16Q164 14 169 47L193 192 207 31Q210 2 230 5Q250 9 248 39L239 202 283 79Q294 48 314 58Q332 66 319 97L283 235 341 173Q363 151 381 166Q395 181 373 205L307 297Q320 352 285 394L222 470 191 570Z" fill="url(#'+id+'s)" stroke="#252b27" stroke-width="3"/><path d="M63 89Q73 81 84 100L95 130Q83 142 70 137L60 108Z M137 30Q147 23 155 40L162 75Q147 84 137 75Z M220 18Q232 12 239 29L237 65Q224 72 214 64Z M300 68Q313 62 318 80L305 111Q291 114 284 104Z M354 172Q369 163 378 177L356 205Q342 203 339 193Z" fill="url(#'+id+'n)" stroke="#51574d" stroke-width="2"/><g stroke="#373f39" fill="none" stroke-linecap="round"><path d="M87 149Q102 144 112 133M105 178L126 170M145 99L171 94M150 119L176 115M212 88L241 90M210 112L240 115M278 133L305 143M269 158L294 168M322 214L345 233" stroke-width="4"/><path d="M113 280Q166 232 206 247Q249 256 268 287M121 309Q168 277 209 291Q249 306 279 287M122 328Q139 367 192 381Q229 380 255 350M161 279Q148 319 173 351M215 305Q208 345 190 368M132 415Q161 438 214 416M119 439Q159 460 209 438" stroke-width="5"/><path d="M104 525Q133 471 140 428T162 360M186 509Q169 458 182 413T228 350M118 394Q145 378 160 353M232 384Q255 348 256 315M176 257L177 219 166 174M233 258L226 218 226 146" stroke="#485658" stroke-width="3"/></g><path d="M17 570L54 475Q92 483 129 510L191 570Z" fill="#161b1a" opacity=".7"/></g></svg>'}
 let scareTimer=0,toastTimer=0;
 function reward(k,silent=false){if(!silent)sound('item');let n=$('#reward'),labels={relocated:['↠','MOVED BY OPERATOR','운영자가 위치를 변경했습니다'],push_sent:['↠','TEAMMATE PUSHED','괴물 쪽으로 팀원을 밀었습니다'],pushed:['!','YOU WERE PUSHED','팀원에게 밀렸습니다'],breaker:['⛏','WALL BREAKER','벽 앞에서 BREAK · 벽 1칸 파괴'],broken:['✓','WALL BROKEN','새로운 통로가 열렸습니다'],overview:['✦','RARE · MAP REVEAL','전체 미로 공개 · 5초'],light:['✦','LIGHT BOOST','탐색 시야 범위 확대 · 15초'],speed:['ϟ','SPEED BOOST','이동 속도 증가 · 10초'],armor:['⛨','PROTECTION','괴물 공격 방어 · 20초'],sent:['✓','PRANK SENT','팀원에게 공포 효과 전달'],shield:['⛨','SHIELD BLOCKED','보호막으로 공격 방어']},v=labels[k];n.innerHTML='<b>'+v[0]+' '+v[1]+'</b><small>'+v[2]+'</small>';n.classList.remove('hidden');clearTimeout(toastTimer);toastTimer=setTimeout(()=>n.classList.add('hidden'),2400)}
-const ENEMY_NAMES={doctor:'의사 좀비',worker:'감염된 인부',suit:'호텔 고스트',spirit:'영안실 유령',mutant:'변이 실험체'};
+const ENEMY_NAMES={oni:'푸른 돌진 괴물',doctor:'의사 좀비',worker:'감염된 인부',suit:'호텔 고스트',spirit:'영안실 유령',mutant:'변이 실험체'};
 function deathPortrait(kind){
+ if(kind==='oni'){let c=document.createElement('canvas');c.width=c.height=360;let x=c.getContext('2d');x.translate(180,180);x.scale(2.8,2.8);oniArt(x,0);return '<img src="'+c.toDataURL()+'" alt="ONI">'}
  let c=document.createElement('canvas');c.width=360;c.height=360;let x=c.getContext('2d');let p={doctor:['#a2aa91','#d5d6c8','#87998d'],worker:['#77854e','#d9a435','#a8652d'],suit:['#a1c8d0','#303747','#d6d5c6'],spirit:['#526878','#dae5e5','#a4c4d0'],mutant:['#9a777e','#66545b','#91b34a']}[kind];
  if(!p)return face;
  x.imageSmoothingEnabled=false;let r=rnd(937);function b(a,y,w,h,color){x.fillStyle=color;x.fillRect(a*10,y*10,w*10,h*10)}
@@ -873,7 +907,7 @@ connect();updateUI();requestAnimationFrame(frame);
 </script></body></html>"""
 
 async def index(req):return web.Response(text=HTML,content_type='text/html',headers={'Cache-Control':'no-store, max-age=0'})
-async def health(req):return web.json_response({'ok':True,'version':'2.21.1','maps':5,'capacity':70})
+async def health(req):return web.json_response({'ok':True,'version':'2.22.0','maps':5,'capacity':70})
 async def qr(req):
     url=os.getenv('PUBLIC_URL') or ('https://'+req.host if req.headers.get('X-Forwarded-Proto')=='https' else ('http://'+req.host))
     im=qrcode.make(url);b=io.BytesIO();im.save(b,format='PNG');return web.Response(body=b.getvalue(),content_type='image/png')
@@ -925,6 +959,9 @@ async def ws(req):
                     elif kind=='fill':a.fill(t)
                     elif kind=='remove':a.remove(t,int(m.get('slot',-1)))
                     elif kind=='start':a.begin(t)
+                    elif kind=='raid':
+                        a.launch_raid(m.get('round_id'),m.get('direction'),m.get('lane'))
+                        await sock.send_json({'type':'raid_ack'})
                     elif kind=='relocate':
                         x,y=a.relocate(m.get('round_id'),m.get('entity'),int(m.get('id',-1)),float(m.get('x')),float(m.get('y')))
                         await sock.send_json({'type':'relocate_ack','x':x,'y':y})
