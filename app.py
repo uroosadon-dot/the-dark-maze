@@ -189,7 +189,7 @@ class Arena:
         x,y=target;p['angle']=math.atan2(y+.5-p['y'],x+.5-p['x']);p['breaking']={'x':x,'y':y,'until':now+BREAK_DURATION};p['dx']=p['dy']=0
         return True
     def push_options(self,p,now):
-        if self.phase!='running' or now<self.start or p['team']!=self.active or p['dead_until'] or p['pushed_until']>now or p['breaking']:return []
+        if self.phase!='running' or now<self.start or p['team']!=self.active or p['dead_until'] or p['pushed_until']>now or p['breaking'] or p['cpu'] or not p['online']:return []
         g=self.world['grid'];options=[]
         for q in self.players.values():
             if q is p or q['team']!=p['team'] or q['dead_until'] or q['push_guard']>now or q['immune']>now or not q['online']:continue
@@ -347,7 +347,7 @@ class Arena:
                 # Only nearby, directly visible teammates are revealed; no global tracking.
                 if self.phase=='running' and not p['dead_until']:
                     out['nearby']=[dict({k:q[k] for k in ('name','slot','x','y','angle','cpu')},moving=math.hypot(q['dx'],q['dy'])>.05 or q['cpu']) for q in self.players.values() if q is not p and q['team']==p['team'] and not q['dead_until'] and q['online'] and line_of_sight(self.world['grid'],p,q,PLAYER_VISION_BOOST if p['light']>now else PLAYER_VISION)]
-                    out['push_targets']=[{'slot':q['slot'],'name':q['name']} for _,_,q,m in self.push_options(p,now)][:1]
+                    out['push_targets']=[{'slot':q['slot'],'name':q['name']} for _,_,q,m in self.push_options(p,now)][:1] if p['push_ready']<=now else []
                 out.update(world={'grid':self.world['grid'],'exit':self.world['exit'],'theme':self.world['theme'],'items':[{'x':v['x'],'y':v['y']} for v in self.world['items'] if self.lights_on or line_of_sight(self.world['grid'],p,v,PLAYER_VISION_BOOST if p['light']>now else PLAYER_VISION)]},mobs=[{k:v for k,v in m.items() if k in ('id','kind','x','y','angle','speed','trail','chase')} for m in self.mobs if self.lights_on or math.hypot(m['x']-p['x'],m['y']-p['y'])<11])
         return out
 
@@ -954,6 +954,23 @@ async def test():
     cp['light']=time.monotonic()-.01;visible=chase.snapshot('player',cid)['world']['items'];assert len(visible)==1 and chase.snapshot('player',cid)['me']['light']==0
     chase.set_lights(True);assert len(chase.snapshot('player',cid)['world']['items'])==3;chase.set_lights(False)
     print('PASS: exact circular radius, blocked wall/corner rays, server light expiry, admin exception')
+    sh=Arena();pa=sh.new('Pusher',0);pb=sh.new('Ally',0);pc=sh.new('Other team',1);sh.fill(0);sh.begin(0,countdown=0)
+    p,q=sh.players[pa],sh.players[pb];p.update(x=10.5,y=10.5,online=True,immune=0);q.update(x=11.5,y=10.5,online=True,immune=0)
+    sh.world['grid']=[[int(x==0 or y==0 or x==N-1 or y==N-1) for x in range(N)] for y in range(N)]
+    sh.world['items']=[];sh.world['exit']=[29.5,29.5]
+    for other in sh.players.values():
+        if other is not p and other is not q:other.update(x=25.5,y=25.5)
+    assert not sh.push(pa,q['slot'])
+    m={'x':15.5,'y':10.5,'angle':0,'kind':'doctor','chase':0,'speed':1.55,'trail':[]}
+    sh.mobs=[m]
+    assert sh.snapshot('player',pa)['push_targets']==[{'slot':q['slot'],'name':'Ally'}]
+    sh.world['grid'][10][13]=1;assert not sh.push(pa,q['slot']);sh.world['grid'][10][13]=0
+    assert not sh.push(pc,q['slot'])
+    assert sh.push(pa,q['slot']) and abs(q['x']-13.5)<.001 and p['push_ready']>time.monotonic()+19 and q['pushed_until']>time.monotonic() and not sh.push(pa,q['slot'])
+    assert m['forced_slot']==q['slot'] and m['forced_until']>time.monotonic()
+    q['deaths']=2;p['deaths']=1;sh.finish(p)
+    assert sh.records[0]['deaths']==3 and sh.leaderboard()[0]['deaths']==3
+    print('PASS: shared monster detection, nearby teammate push, wall safety, cooldown, cross-team rejection, team death total')
     print('PASS: teammate-only directional calls, 20-second cooldown, 3-second expiry, dead player restriction and round reset')
     for i,kind in enumerate(ENEMY_TYPES):
         wave=Arena();wave.assignment[0]=i;wave.fill(0);wave.begin(0,countdown=0);wave.next_mob=0;wave.step(.05)
