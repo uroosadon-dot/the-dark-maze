@@ -59,6 +59,34 @@ jobs:
                   player.locator('#back').click()
                   player.locator('#practiceMap').wait_for()
               assert len(images)==5
+              # Deterministic fixture: a light pickup at spawn, open floor on the
+              # right and a solid wall on the left. Simulate a throttled mobile tab.
+              import json
+              vision=browser.new_context(viewport={'width':390,'height':844},is_mobile=True,has_touch=True).new_page()
+              vision.on('pageerror',lambda err:errors.append(str(err)))
+              vision.clock.install()
+              def light_fixture(route):
+                  grid=[[int(x==0 or y==0 or x==30 or y==30 or (x==9 and 5<=y<=16)) for x in range(31)] for y in range(31)]
+                  route.fulfill(json={'grid':grid,'theme':'WARD 09','exit':[29.5,29.5],'starts':[[10.5,10.5]],'items':[{'x':10.5,'y':10.5,'kind':0},{'x':8.5,'y':10.5,'kind':1}]})
+              vision.route('**/practice?map=*',light_fixture)
+              vision.goto('http://127.0.0.1:10000/')
+              vision.locator('#practice').click()
+              vision.locator('#hud').get_by_text('LIGHT 15s',exact=True).wait_for()
+              vision.wait_for_timeout(150)
+              def pixel(dx,dy):
+                  return vision.locator('#view').evaluate('(c,offset)=>Array.from(c.getContext("2d").getImageData(Math.round((c.clientWidth/2+offset[0])*c.width/c.clientWidth),Math.round((c.clientHeight/2+offset[1])*c.height/c.clientHeight),1,1).data)',[dx,dy])
+              assert pixel(165,0)!=[2,4,4,255],pixel(165,0)
+              assert pixel(-75,0)==[2,4,4,255],pixel(-75,0)
+              assert pixel(0,190)==[2,4,4,255],pixel(0,190)
+              vision.screenshot(path='light-boost.png')
+              vision.clock.fast_forward(15100)
+              vision.locator('#hud').get_by_text('LIGHT',exact=False).wait_for(state='hidden')
+              vision.wait_for_timeout(150)
+              assert pixel(165,0)==[2,4,4,255],pixel(165,0)
+              assert pixel(-75,0)==[2,4,4,255],pixel(-75,0)
+              vision.screenshot(path='light-expired.png')
+              vision.close()
+              print('PASS: actual canvas pixel checks beyond radius and behind wall, light expiration after 15 seconds even with throttled frames')
               # Use a real training map with a test-only starting position in the corridor
               # adjoining the exit, then walk the final tile through normal keyboard input.
               import json
