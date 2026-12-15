@@ -252,6 +252,28 @@ jobs:
               admin.on('dialog',lambda d:d.accept())
               admin.get_by_role('button',name='RESET',exact=True).click()
               player.locator('#join').wait_for()
+              # Start with exactly three human players and no CPUs, select any map,
+              # then restart in random mode and ensure the previous map is excluded.
+              admin.wait_for_function('()=>S.teams.every(t=>t.count===0)')
+              partial=[player,page(mobile=True),page(mobile=True)]
+              for i,pg in enumerate(partial):
+                  pg.locator('#name').fill('Partial '+str(i+1))
+                  pg.locator('#join button.primary').click()
+                  pg.get_by_text('STANDBY / 대기 중').wait_for()
+              red.get_by_text('RED · 3/7',exact=False).wait_for()
+              red.locator('[data-map-team="0"]').select_option('2')
+              assert red.get_by_role('button',name='START').is_enabled()
+              red.get_by_role('button',name='START').click()
+              admin.wait_for_function("()=>S.phase==='running' && S.world.theme==='ASHEN HOTEL' && S.players.length===3 && S.players.every(p=>!p.cpu)")
+              for pg in partial:
+                  pg.locator('#countdown .cdNumber').wait_for()
+              admin.get_by_role('button',name='END / DNF').click()
+              admin.wait_for_function("()=>S.phase==='finished'")
+              assert red.locator('[data-map-team="0"]').input_value()=='auto'
+              red.get_by_role('button',name='START').click()
+              admin.wait_for_function("()=>S.phase==='running' && S.world.theme!=='ASHEN HOTEL' && S.players.length===3")
+              admin.screenshot(path='partial-team-random-map.png')
+              print('PASS: three human players without CPUs, selected map and non-repeating random replay')
               assert not errors,errors
               browser.close()
           print('PASS: Chromium mobile join, training, operator login, CPU fill, projector QR, round start and DNF, lobby return; no JavaScript exceptions')
