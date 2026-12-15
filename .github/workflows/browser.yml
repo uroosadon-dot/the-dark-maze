@@ -196,6 +196,17 @@ jobs:
               screen.get_by_text('RED · DNF',exact=False).wait_for()
               screen.locator('.broadcastRanking .rankLine').nth(9).wait_for()
               screen.screenshot(path='broadcast-results.png')
+              # Replay the completed team directly, without resetting registration.
+              assert red.get_by_role('button',name='START').is_enabled()
+              red.get_by_role('button',name='START').click()
+              player.locator('#countdown .cdNumber').wait_for()
+              screen.locator('#countdown .cdNumber').wait_for()
+              player.locator('#stick').wait_for(timeout=8000)
+              screen.locator('#countdown').wait_for(state='hidden')
+              assert red.get_by_text('RED · 7/7',exact=False).is_visible()
+              admin.get_by_role('button',name='END / DNF').click()
+              player.get_by_text('ROUND COMPLETE').wait_for()
+              screen.get_by_text('RED · DNF',exact=False).wait_for()
               admin.get_by_role('button',name='LOBBY',exact=True).click()
               player.get_by_text('ROUND COMPLETE').wait_for()
               with admin.expect_download() as download:
