@@ -50,6 +50,7 @@ jobs:
                   with player.expect_response(lambda r: '/practice?map='+str(i) in r.url and r.status==200) as response:
                       player.locator('#practice').click()
                   assert response.value.json()['theme']==theme
+                  assert len(response.value.json()['items'])==32
                   player.locator('#stick').wait_for()
                   player.locator('#hud').get_by_text(theme,exact=False).wait_for()
                   player.locator('#callBtn').wait_for()
@@ -84,6 +85,10 @@ jobs:
               vision.wait_for_timeout(150)
               assert pixel(165,0)==[2,4,4,255],pixel(165,0)
               assert pixel(-75,0)==[2,4,4,255],pixel(-75,0)
+              # Check the actual yellow pixels of an in-range pickup, and no pixels through a wall.
+              pickup=vision.evaluate("""()=>{let w=practice.world,p=practice.me,t=46,cx=W/2-p.x*t,cy=H/2-p.y*t;w.items=[{x:p.x+2,y:p.y,kind:7},{x:p.x-2,y:p.y,kind:5}];ctx.fillStyle='#020404';ctx.fillRect(0,0,W,H);drawPlayerScene(w,p,t,cx,cy,performance.now(),[],[],false);let d=C.width/W;function yellow(x,y){let v=ctx.getImageData(Math.round((x-12)*d),Math.round((y-12)*d),Math.round(24*d),Math.round(24*d)).data;let count=0;for(let i=0;i<v.length;i+=4)if(v[i]>210&&v[i+1]>175&&v[i+2]<150)count++;return count}return {visible:yellow(W/2+92,H/2),hidden:yellow(W/2-92,H/2)}}""")
+              assert pickup['visible']>10 and pickup['hidden']==0,pickup
+              print('PASS: visible yellow item pixels and no pickup leak through wall')
               vision.screenshot(path='light-expired.png')
               vision.close()
               print('PASS: actual canvas pixel checks beyond radius and behind wall, light expiration after 15 seconds even with throttled frames')
