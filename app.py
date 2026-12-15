@@ -1087,6 +1087,22 @@ async def test():
         assert len(w['items'])==32 and len({(i['x'],i['y']) for i in w['items']})==32
         assert all(any(line_of_sight(g,{'x':p[0],'y':p[1]},i,PLAYER_VISION) for i in w['items']) for p in w['starts'])
     print('PASS: ten distinct exit coordinates, seven separated reachable starting positions per maze')
+    for mi in range(5):
+        a=Arena();a.assignment[0]=mi;pid=a.new('Collector',0);a.fill(0);a.begin(0,countdown=0)
+        p=a.players[pid];ps=[q for q in a.players.values() if q['team']==0]
+        original=a.world['items'].pop();now=time.monotonic();a.item_queue.append((now+5,original['x'],original['y']))
+        a.respawn_items(now+4.99,ps);assert len(a.world['items'])==31
+        a.respawn_items(now+5,ps);assert len(a.world['items'])==32 and not a.item_queue
+        it=a.world['items'][-1];assert math.hypot(it['x']-original['x'],it['y']-original['y'])>=2 and a.world['grid'][int(it['y'])][int(it['x'])]==0
+        assert all(math.hypot(it['x']-q['x'],it['y']-q['y'])>=2.5 for q in ps)
+        assert all(not line_of_sight(a.world['grid'],q,it,PLAYER_VISION) for q in ps)
+        assert len({(it['x'],it['y']) for it in a.world['items']})==32
+        for _ in range(4):
+            it=a.world['items'].pop();a.item_queue.append((now+10,it['x'],it['y']))
+        a.respawn_items(now+10,ps);assert len(a.world['items'])==32 and not a.item_queue
+        a.item_queue.append((now+30,1.5,1.5));a.finish();assert not a.item_queue
+        a.begin(0,countdown=0);assert len(a.world['items'])==32 and not a.item_queue
+    print('PASS: five-second pickup respawn, safe randomized cells, simultaneous respawn, 32 cap and round cleanup on all five maps')
     unit=Arena(); ids=[unit.new('Test '+str(i),0) for i in range(7)]
     try:unit.new('Overflow',0);raise AssertionError('Team cap')
     except ValueError:pass
